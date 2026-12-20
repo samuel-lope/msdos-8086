@@ -466,7 +466,26 @@ export class DosTerminalDO extends DurableObject<Env> {
         data?: string;
         ascii?: number;
         scancode?: number;
+        name?: string;
       };
+      // Protocolo uniterm: acoes da maquina chegam como
+      // {type:"control", name:"reset"|"flush"|"reset-drive"}.
+      // Os tipos legados abaixo continuam aceitos.
+      if (parsed.type === "control") {
+        if (parsed.name === "reset") {
+          await this.resetMachine(this.sessionId);
+          return;
+        }
+        if (parsed.name === "flush") {
+          await this.flushDrive(this.sessionId);
+          return;
+        }
+        if (parsed.name === "reset-drive") {
+          await this.resetDrive(this.sessionId);
+          return;
+        }
+        return;
+      }
       if (parsed.type === "reset") {
         await this.resetMachine(this.sessionId);
         return;
