@@ -21,5 +21,5 @@ Este diretório contém o montador 8086 de duas passagens (`asm8086.ts`) e os fo
 
 ## Scripts de Build & Seed
 - `scripts/build-dos.sh`: monta `boot.asm`, `doskernel.asm`, `hello.asm` e `tbasic.asm`; valida `boot.bin == 512` B e `doskernel.bin <= 8192` B.
-- `scripts/pack-image.ts`: empacota a unidade A: (`163.840` B) em `src/dos-image.ts` (RLE + Base64 V8).
+- `scripts/pack-image.ts`: empacota a unidade A: (`163.840` B) em `src/dos-image.ts` (RLE + Base64 V8); inclui o `COMMAND.COM` genuíno do MS-DOS 1.25 a partir de `toolchain/bin/` (ver `toolchain/bin/README.md`).
 - `scripts/seed-drive-c.ts` & `scripts/verify-bin.sh`: baixam `v1.25/bin`, normalizam nomes 8.3, validam SHA-256 e geram/enviam a imagem FAT12 1.44 MB da unidade C: (`drive-c/images/c-base.img`) para o R2.

@@ -232,15 +232,28 @@ describe("MS-DOS v1.25/bin & INT 21h FCB/0Ah Compatibility", () => {
     }
 
     // COMMAND.COM as a nested shell: the resident part reloads its
-    // transient portion from A:\COMMAND.COM (period-correct DOS 1.25
-    // behaviour). The demo floppy in A: has no COMMAND.COM, so it must ask
-    // for the DOS disk — and must not halt.
+    // transient portion from A:\COMMAND.COM. Since the floppy gained the
+    // genuine COMMAND.COM (vendored in toolchain/bin), the real MS-DOS 1.25
+    // interpreter now starts: it runs A:\AUTOEXEC.BAT (VER fails — VER is
+    // not an internal command in DOS 1.25 — then DIR lists drive C:) and
+    // settles on its own "C>" prompt.
     {
       const { cpu, bus, bios } = await freshMachine();
       bios.enqueueAscii("COMMAND\r");
       const out = runSync(cpu, bus, bios, 1_000_000);
       expect(cpu.halted).toBe(false);
-      expect(out).toContain("Insert DOS disk in drive A");
+      expect(out).not.toContain("Insert DOS disk in drive A");
+      expect(out).toContain("Bad command or file name"); // VER from AUTOEXEC.BAT
+      expect(out).toContain("28 File(s)"); // DIR from AUTOEXEC.BAT, listing C:
+      expect(out).toContain("C>");
+      expect(cpu.waitingForInput).toBe(true);
+
+      // The nested shell is fully operational: its internal DIR works.
+      bios.enqueueAscii("DIR\r");
+      const out2 = runSync(cpu, bus, bios, 1_000_000);
+      expect(cpu.halted).toBe(false);
+      expect(out2).toContain("COMMAND  COM");
+      expect(out2).toContain("28 File(s)");
       expect(cpu.waitingForInput).toBe(true);
     }
   });
