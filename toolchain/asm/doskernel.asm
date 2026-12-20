@@ -129,19 +129,37 @@ int21_handler:
     CMP AH, 0x01
     JE .read_echo
     CMP AH, 0x02
-    JE .write_char
+    JNE .n02
+    JMP .write_char
+.n02:
     CMP AH, 0x06
-    JE .direct_io
+    JNE .n06
+    JMP .direct_io
+.n06:
     CMP AH, 0x07
-    JE .read_raw
+    JNE .n07
+    JMP .read_raw
+.n07:
     CMP AH, 0x08
-    JE .read_raw
+    JNE .n08
+    JMP .read_raw
+.n08:
     CMP AH, 0x09
-    JE .write_str
+    JNE .n09
+    JMP .write_str
+.n09:
+    CMP AH, 0x0A
+    JNE .n0a
+    JMP .buf_input
+.n0a:
     CMP AH, 0x0B
     JNE .n0b
     JMP .stdin_status
 .n0b:
+    CMP AH, 0x0C
+    JNE .n0c
+    JMP .flush_input
+.n0c:
     CMP AH, 0x0E
     JNE .n0e
     JMP .set_drv
@@ -162,6 +180,8 @@ int21_handler:
     JNE .n35
     JMP .get_vec
 .n35:
+    ; Delegate FCB (0Fh..29h), DTA (1Ah/2Fh), PSP (26h), Date/Time (2Ah/2Ch) to HLE
+    INT 0x2E
     IRET
 
 .term:
@@ -231,6 +251,121 @@ int21_handler:
     POP AX
     IRET
 
+; AH = 0Ah: Buffered Console Input (DS:DX -> [maxLen, count, chars...])
+.buf_input:
+    PUSH AX
+    PUSH BX
+    PUSH CX
+    PUSH SI
+    MOV SI, DX
+    MOV BL, [SI]        ; maxLen (including CR)
+    OR BL, BL
+    JZ .bi_ret
+    DEC BL              ; max chars excluding CR
+    XOR BH, BH          ; current count = 0
+.bi_loop:
+    XOR AH, AH
+    INT 0x16
+    CMP AL, 0x03        ; Ctrl+C
+    JE .bi_ctrlc
+    CMP AL, 0x0D        ; Enter
+    JE .bi_enter
+    CMP AL, 0x0A
+    JE .bi_enter
+    CMP AL, 0x08        ; Backspace
+    JE .bi_bs
+    CMP AL, 0x7F
+    JE .bi_bs
+    CMP AL, 0x20
+    JB .bi_loop
+    CMP BH, BL
+    JAE .bi_loop
+    PUSH BX
+    MOV BL, BH
+    XOR BH, BH
+    MOV [SI + 2 + BX], AL
+    POP BX
+    INC BH
+    PUSH BX
+    MOV AH, 0x0E
+    MOV BX, 0x0007
+    INT 0x10
+    POP BX
+    JMP SHORT .bi_loop
+
+.bi_bs:
+    OR BH, BH
+    JZ .bi_loop
+    DEC BH
+    PUSH BX
+    MOV AH, 0x0E
+    MOV BX, 0x0007
+    MOV AL, 0x08
+    INT 0x10
+    MOV AL, ' '
+    INT 0x10
+    MOV AL, 0x08
+    INT 0x10
+    POP BX
+    JMP SHORT .bi_loop
+
+.bi_ctrlc:
+    POP SI
+    POP CX
+    POP BX
+    POP AX
+    MOV AX, 0x0060
+    MOV DS, AX
+    MOV DX, msg_ctrlc
+    MOV AH, 0x09
+    INT 0x21
+    JMP shell_prompt
+
+.bi_enter:
+    MOV [SI + 1], BH
+    PUSH BX
+    MOV BL, BH
+    XOR BH, BH
+    MOV BYTE [SI + 2 + BX], 0x0D
+    MOV AH, 0x0E
+    MOV BX, 0x0007
+    MOV AL, 0x0D
+    INT 0x10
+    POP BX
+.bi_ret:
+    POP SI
+    POP CX
+    POP BX
+    POP AX
+    IRET
+
+; AH = 0Ch: Flush Keyboard Buffer and Execute Console Input Function in AL
+.flush_input:
+    PUSH AX
+.fi_drain:
+    MOV AH, 0x01
+    INT 0x16
+    JZ .fi_go
+    XOR AH, AH
+    INT 0x16
+    JMP SHORT .fi_drain
+.fi_go:
+    POP AX
+    MOV AH, AL
+    CMP AH, 0x01
+    JE .fi_disp
+    CMP AH, 0x06
+    JE .fi_disp
+    CMP AH, 0x07
+    JE .fi_disp
+    CMP AH, 0x08
+    JE .fi_disp
+    CMP AH, 0x0A
+    JE .fi_disp
+    IRET
+.fi_disp:
+    JMP int21_handler
+
 .stdin_status:
     MOV AH, 0x01
     INT 0x16
@@ -250,7 +385,7 @@ int21_handler:
 .sd_a:
     MOV BYTE [CS:cur_drive], 0x00
 .sd_done:
-    MOV AL, 3
+    INT 0x2E
     IRET
 
 .get_drv:
@@ -1298,11 +1433,51 @@ try_run_ext:
     RET
 
 write_psp_tail:
+    PUSH AX
+    PUSH CX
+    PUSH DX
     PUSH DS
     PUSH SI
     PUSH DI
+    ; Zero 256-byte PSP at ES:0000
+    XOR DI, DI
+    XOR AL, AL
+    MOV CX, 256
+    CLD
+    REP STOSB
+    MOV WORD [ES:0x0000], 0x20CD ; INT 20h
+    MOV WORD [ES:0x0002], 0x9FFF ; Top of conventional memory
+    MOV BYTE [ES:0x0005], 0xCB   ; RETF
+    MOV WORD [ES:0x0006], 0xFE00
+
+    ; Sync default drive + DTA (1000:0080) with DosFcbBridge
     MOV AX, 0x0060
     MOV DS, AX
+    XOR DL, DL
+    CMP BYTE [cur_drive], 0x80
+    JNE .psp_drv
+    MOV DL, 2
+.psp_drv:
+    MOV AH, 0x0E
+    INT 0x21
+    PUSH DS
+    PUSH ES
+    POP DS
+    MOV DX, 0x0080
+    MOV AH, 0x1A
+    INT 0x21
+    POP DS
+
+    ; Parse FCB1 (ES:005C) and FCB2 (ES:006C) from arg_ptr
+    MOV SI, [arg_ptr]
+    MOV DI, 0x005C
+    MOV AX, 0x2901
+    INT 0x21
+    MOV DI, 0x006C
+    MOV AX, 0x2901
+    INT 0x21
+
+    ; Write command tail at ES:0080
     MOV SI, [arg_ptr]
     MOV DI, 0x0081
     XOR CX, CX
@@ -1326,6 +1501,9 @@ write_psp_tail:
     POP DI
     POP SI
     POP DS
+    POP DX
+    POP CX
+    POP AX
     RET
 
 ; =============================================================================

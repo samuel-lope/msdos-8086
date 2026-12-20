@@ -4,11 +4,10 @@ import { CPU8086, type CpuSnapshot } from "./cpu8086.js";
 import { BiosHLE, type BiosSnapshot } from "./bios.js";
 import { getDosBootImage } from "./dos-image.js";
 import {
-  ETagConflictError,
-  R2DriveC,
-  type R2DriveMetrics,
-  type R2DriveSnapshot
-} from "./r2-drive.js";
+  SqliteDriveC,
+  type DriveCMetrics,
+  type SqliteDriveSnapshot
+} from "./sqlite-drive.js";
 
 export const MAX_STEPS_PER_SLICE = 50_000;
 const MAX_PREFETCHES_PER_SLICE = 64;
@@ -34,7 +33,7 @@ export interface MachineStatus {
   halted: boolean;
   waitingForInput: boolean;
   lastError: string | null;
-  driveC: R2DriveMetrics;
+  driveC: DriveCMetrics;
 }
 
 interface PersistedSnapshot {
@@ -42,7 +41,7 @@ interface PersistedSnapshot {
   cpu: CpuSnapshot;
   bus: BusSnapshot;
   bios: BiosSnapshot;
-  driveC: R2DriveSnapshot;
+  driveC: SqliteDriveSnapshot;
 }
 
 function hex4(n: number): string {
@@ -53,7 +52,7 @@ export class DosTerminalDO extends DurableObject<Env> {
   private bus = new Bus8086();
   private cpu = new CPU8086();
   private bios = new BiosHLE();
-  private driveC: R2DriveC;
+  private driveC: SqliteDriveC;
   private sessionId: string;
   private termHistory = "";
   private initialized = false;
@@ -61,7 +60,12 @@ export class DosTerminalDO extends DurableObject<Env> {
   constructor(ctx: DurableObjectState, env: Env) {
     super(ctx, env);
     this.sessionId = ctx.id.toString();
-    this.driveC = new R2DriveC(env.DOS_DRIVE_C, this.sessionId, { mode: "overlay" });
+    this.driveC = new SqliteDriveC(
+      ctx.storage.sql,
+      <T>(fn: () => T) => ctx.storage.transactionSync(fn),
+      env.DOS_DRIVE_C,
+      this.sessionId
+    );
     this.bus.attachDriveC(this.driveC);
     this.cpu.onBiosTrap = (vec, c, b) => this.bios.handleInterrupt(vec, c, b);
 
@@ -105,6 +109,7 @@ export class DosTerminalDO extends DurableObject<Env> {
     }
     if (!this.initialized) {
       this.initialized = true;
+      await this.driveC.ensureSeededFromR2();
       this.bootFresh();
       await this.runSliceAsync();
       this.persistState();
@@ -151,16 +156,7 @@ export class DosTerminalDO extends DurableObject<Env> {
 
     const output = this.bios.drainOutput();
     this.appendHistory(output);
-
-    try {
-      await this.driveC.flush();
-    } catch (err) {
-      if (err instanceof ETagConflictError) {
-        this.cpu.lastError = err.message;
-      } else {
-        throw err;
-      }
-    }
+    await this.driveC.flush();
 
     const m = this.driveC.getMetrics();
     console.log(
@@ -168,12 +164,12 @@ export class DosTerminalDO extends DurableObject<Env> {
         event: "dos_slice",
         sessionId: this.sessionId,
         cycles: this.cpu.cycles,
-        prefetches,
-        r2Hits: m.cacheHits,
-        r2Misses: m.cacheMisses,
-        sectorsRead: m.sectorsRead,
-        sectorsWritten: m.sectorsWritten,
-        r2LatencyMs: m.r2LatencyMs
+        backend: m.storageBackend,
+        cacheHits: m.cacheHits,
+        cacheMisses: m.cacheMisses,
+        sqliteReads: m.sqliteReads,
+        sqliteWrites: m.sqliteWrites,
+        txCommits: m.txCommits
       })
     );
 
@@ -264,6 +260,7 @@ export class DosTerminalDO extends DurableObject<Env> {
     this.sessionId = sessionId;
     this.driveC.setSessionId(sessionId);
     this.initialized = true;
+    await this.driveC.ensureSeededFromR2();
     this.bootFresh();
 
     const output = await this.runSliceAsync();

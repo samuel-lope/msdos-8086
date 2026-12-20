@@ -1,4 +1,5 @@
-import { DRIVE_C_GEOMETRY, type R2DriveC } from "./r2-drive.js";
+import { DRIVE_C_GEOMETRY } from "./r2-drive.js";
+import type { DriveCBackend } from "./sqlite-drive.js";
 
 export const RAM_SIZE = 0x100000; // 1 MB (20-bit address space)
 export const CONVENTIONAL_END = 0xa0000; // 640 KB
@@ -100,7 +101,7 @@ export class Bus8086 {
   private portHandlers = new Map<number, IoPortHandler>();
   private portLatches = new Map<number, number>();
   private disk: Uint8Array | null = null;
-  private driveC: R2DriveC | null = null;
+  private driveC: DriveCBackend | null = null;
   private geometry: DiskGeometry = {
     sectorsPerTrack: 8,
     heads: 1,
@@ -245,11 +246,11 @@ export class Bus8086 {
     return this.disk;
   }
 
-  attachDriveC(driveC: R2DriveC | null): void {
+  attachDriveC(driveC: DriveCBackend | null): void {
     this.driveC = driveC;
   }
 
-  getDriveC(): R2DriveC | null {
+  getDriveC(): DriveCBackend | null {
     return this.driveC;
   }
 

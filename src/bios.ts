@@ -1,5 +1,6 @@
 import { Bus8086, VRAM_START } from "./bus8086.js";
 import { CPU8086, FLAG_CF, FLAG_IF, FLAG_ZF } from "./cpu8086.js";
+import { DosFcbBridge, type DosFcbSnapshot } from "./dos-fcb.js";
 
 export interface KeyEvent {
   ascii: number;
@@ -12,6 +13,7 @@ export interface BiosSnapshot {
   cursorRow: number;
   cursorCol: number;
   videoMode: number;
+  fcb?: DosFcbSnapshot;
 }
 
 const ASCII_TO_SCANCODE: Record<number, number> = {
@@ -30,6 +32,7 @@ export class BiosHLE {
   private cursorCol = 0;
   private videoMode = 0x03;
   pendingDiskPrefetch: { lba: number; count: number } | null = null;
+  readonly fcb = new DosFcbBridge();
 
   reset(bus: Bus8086): void {
     this.keyboardQueue = [];
@@ -191,6 +194,9 @@ export class BiosHLE {
         return true;
       case 0x21:
         return this.handleInt21Bridge(cpu, bus);
+      case 0x2e:
+        this.fcb.handleExtendedInt21(cpu, bus);
+        return true;
       default:
         // Unhandled BIOS vector: clean IRET
         return true;
@@ -343,6 +349,9 @@ export class BiosHLE {
         cpu.bx = 0;
         cpu.cx = 0;
         break;
+      default:
+        this.fcb.handleExtendedInt21(cpu, bus);
+        break;
     }
     return true;
   }
@@ -353,7 +362,8 @@ export class BiosHLE {
       outputBuffer: this.outputBuffer,
       cursorRow: this.cursorRow,
       cursorCol: this.cursorCol,
-      videoMode: this.videoMode
+      videoMode: this.videoMode,
+      fcb: this.fcb.serializeState()
     };
   }
 
@@ -363,5 +373,8 @@ export class BiosHLE {
     this.cursorRow = snap.cursorRow;
     this.cursorCol = snap.cursorCol;
     this.videoMode = snap.videoMode;
+    if (snap.fcb) {
+      this.fcb.deserializeState(snap.fcb);
+    }
   }
 }

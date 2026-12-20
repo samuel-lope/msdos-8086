@@ -365,12 +365,18 @@ export class R2DriveC {
     this.lastEtag = null;
   }
 
-  getMetrics(): R2DriveMetrics {
+  getMetrics(): R2DriveMetrics & {
+    storageBackend: "r2-overlay" | "r2-shared";
+    sqliteReads: number;
+    sqliteWrites: number;
+    txCommits: number;
+  } {
     let dirtyBlocks = 0;
     for (const entry of this.cache.values()) {
       if (entry.dirty) dirtyBlocks++;
     }
     return {
+      storageBackend: this.mode === "overlay" ? "r2-overlay" : "r2-shared",
       cacheHits: this.cacheHits,
       cacheMisses: this.cacheMisses,
       sectorsRead: this.sectorsRead,
@@ -381,7 +387,10 @@ export class R2DriveC {
       dirtyBlocks,
       generation: this.generation,
       etagConflicts: this.etagConflicts,
-      lastEtag: this.lastEtag
+      lastEtag: this.lastEtag,
+      sqliteReads: 0,
+      sqliteWrites: 0,
+      txCommits: 0
     };
   }
 

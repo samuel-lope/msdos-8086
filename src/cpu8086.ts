@@ -613,6 +613,8 @@ export class CPU8086 {
       return 1;
     }
 
+    const trapBefore = this.getFlag(FLAG_TF);
+
     let segOverride: number | null = null;
     let repMode: 0 | 1 | 2 = 0; // 1 = REP/REPE, 2 = REPNE
     let opcode = 0;
@@ -632,6 +634,18 @@ export class CPU8086 {
 
     this.execOpcode(bus, opcode, segOverride, repMode);
     this.cycles++;
+
+    if (
+      trapBefore &&
+      !this.halted &&
+      !this.waitingForInput &&
+      opcode !== 0x9d && // POPF
+      opcode !== 0xcf && // IRET
+      opcode !== 0xcd && // INT imm8
+      opcode !== 0xcc    // INT 3
+    ) {
+      this.irq(bus, 1);
+    }
     return 1;
   }
 
