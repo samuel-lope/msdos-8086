@@ -181,6 +181,15 @@ export class BiosHLE {
         return this.handleInt13(cpu, bus);
       case 0x16:
         return this.handleInt16(cpu);
+      case 0x18: {
+        const msg =
+          "\r\nIBM PC Cassette BASIC ROM (F600:0000) not present.\r\nRun TBASIC for standalone 8086 BASIC.\r\n";
+        for (let i = 0; i < msg.length; i++) {
+          this.putTtyChar(bus, msg.charCodeAt(i));
+        }
+        cpu.irq(bus, 0x20);
+        return true;
+      }
       case 0x19:
         this.boot(cpu, bus);
         return true;

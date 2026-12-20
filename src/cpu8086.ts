@@ -613,6 +613,14 @@ export class CPU8086 {
       return 1;
     }
 
+    // IBM PC Cassette BASIC ROM area (F600:0000 .. FDFF:000F) -> trap via INT 18h
+    const physPc = bus.toPhysical(this.cs, this.ip);
+    if (physPc >= 0xf6000 && physPc < 0xfe000 && this.onBiosTrap) {
+      this.onBiosTrap(0x18, this, bus);
+      this.cycles++;
+      return 1;
+    }
+
     const trapBefore = this.getFlag(FLAG_TF);
 
     let segOverride: number | null = null;

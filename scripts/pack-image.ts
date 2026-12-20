@@ -72,6 +72,7 @@ function main() {
   const boot = fs.readFileSync(path.join(BUILD_DIR, "boot.bin"));
   const kernel = fs.readFileSync(path.join(BUILD_DIR, "doskernel.bin"));
   const helloCom = fs.readFileSync(path.join(BUILD_DIR, "hello.com"));
+  const tbasicCom = fs.readFileSync(path.join(BUILD_DIR, "tbasic.com"));
 
   if (boot.length !== 512) {
     throw new Error(`Invalid boot.bin size: ${boot.length} (expected 512)`);
@@ -126,6 +127,11 @@ function main() {
       name: "HELLO.COM",
       attr: 0x20,
       data: helloCom
+    },
+    {
+      name: "TBASIC.COM",
+      attr: 0x20,
+      data: tbasicCom
     }
   ];
 

@@ -26,6 +26,9 @@ assemble_file "$ASM_DIR/doskernel.asm" "$BUILD_DIR/doskernel.bin"
 echo "[build-dos] Assembling hello.asm..."
 assemble_file "$ASM_DIR/hello.asm" "$BUILD_DIR/hello.com"
 
+echo "[build-dos] Assembling tbasic.asm..."
+assemble_file "$ASM_DIR/tbasic.asm" "$BUILD_DIR/tbasic.com"
+
 BOOT_SIZE=$(wc -c < "$BUILD_DIR/boot.bin" | tr -d ' ')
 if [ "$BOOT_SIZE" -ne 512 ]; then
   echo "[build-dos] ERROR: boot.bin must be 512 bytes, got $BOOT_SIZE" >&2

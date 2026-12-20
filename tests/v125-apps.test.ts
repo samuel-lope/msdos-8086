@@ -163,4 +163,62 @@ describe("MS-DOS v1.25/bin & INT 21h FCB/0Ah Compatibility", () => {
     const edlinExit = runSync(cpu, bus, bios);
     expect(edlinExit).toContain("C:\\>");
   });
+
+  it("traps BASIC.COM IBM F600 ROM jump cleanly and runs standalone TBASIC.COM", async () => {
+    const binDir = path.resolve("build/v1.25-bin");
+    const basicPath = path.join(binDir, "BASIC.COM");
+    const files: Array<{ name: string; data: Uint8Array }> = [
+      { name: "README.TXT", data: new TextEncoder().encode("BASIC test\r\n") }
+    ];
+    if (fs.existsSync(basicPath)) {
+      files.push({ name: "BASIC.COM", data: new Uint8Array(fs.readFileSync(basicPath)) });
+    }
+
+    const { image } = buildFat12DriveCImage(files);
+    const sql = new MockSqlStorage();
+    const driveC = new SqliteDriveC(sql, (fn) => sql.transactionSync(fn), {
+      get: async () => ({ arrayBuffer: async () => image.buffer })
+    } as unknown as R2Bucket, "basic-test");
+    await driveC.ensureSeededFromR2();
+
+    const bus = new Bus8086();
+    const cpu = new CPU8086();
+    const bios = new BiosHLE();
+    cpu.onBiosTrap = (v, c, b) => bios.handleInterrupt(v, c, b);
+    bus.loadDisk(getDosBootImage());
+    bus.attachDriveC(driveC);
+    bios.boot(cpu, bus);
+    runSync(cpu, bus, bios);
+
+    if (fs.existsSync(basicPath)) {
+      bios.enqueueAscii("BASIC\r");
+      const basicOut = runSync(cpu, bus, bios);
+      expect(cpu.halted).toBe(false);
+      expect(cpu.lastError).toBeNull();
+      expect(basicOut).toContain("IBM PC Cassette BASIC ROM (F600:0000) not present");
+      expect(basicOut).toContain("TBASIC");
+      expect(basicOut).toContain("C:\\>");
+    }
+
+    // Run standalone TBASIC.COM (resolved via symmetric C: -> A: fallback)
+    bios.enqueueAscii("TBASIC\r");
+    const tbBanner = runSync(cpu, bus, bios);
+    expect(tbBanner).toContain("Tiny BASIC 8086");
+
+    bios.enqueueAscii("10 LET A = 6 * 7\r");
+    runSync(cpu, bus, bios);
+    bios.enqueueAscii('20 PRINT "ANS=", A\r');
+    runSync(cpu, bus, bios);
+    bios.enqueueAscii("LIST\r");
+    const listOut = runSync(cpu, bus, bios);
+    expect(listOut).toContain("10 LET A = 6 * 7");
+
+    bios.enqueueAscii("RUN\r");
+    const runOut = runSync(cpu, bus, bios);
+    expect(runOut).toContain("ANS= 42");
+
+    bios.enqueueAscii("BYE\r");
+    const byeOut = runSync(cpu, bus, bios);
+    expect(byeOut).toContain("C:\\>");
+  });
 });

@@ -1253,12 +1253,18 @@ cmd_del:
 try_run_ext:
     CALL .try_current_drive
     JNC .ran_ok
-    ; Fallback to C: if currently on A: and C: exists
+    ; Symmetric fallback: A: -> C: (if C: exists), or C: -> A:
     CMP BYTE [cur_drive], 0x00
-    JNE .bad_cmd
+    JNE .chk_fallback_a
     CMP BYTE [has_drive_c], 1
     JNE .bad_cmd
     MOV AL, 0x80
+    CALL select_drive_geom
+    CALL .try_current_drive
+    JNC .ran_ok
+    JMP SHORT .bad_cmd
+.chk_fallback_a:
+    XOR AL, AL
     CALL select_drive_geom
     CALL .try_current_drive
     JNC .ran_ok

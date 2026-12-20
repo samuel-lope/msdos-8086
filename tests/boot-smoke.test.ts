@@ -45,7 +45,8 @@ describe("MS-DOS 8086 Boot & Interactive Shell Smoke Test", () => {
     const dirOut = runUntilIdle(cpu, bus, bios);
     expect(dirOut).toContain("README");
     expect(dirOut).toContain("HELLO");
-    expect(dirOut).toContain("4 File(s)");
+    expect(dirOut).toContain("TBASIC");
+    expect(dirOut).toContain("5 File(s)");
 
     // 4. TYPE README.TXT
     bios.enqueueAscii("TYPE README.TXT\r");
