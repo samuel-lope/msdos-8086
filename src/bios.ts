@@ -60,28 +60,16 @@ export class BiosHLE {
   }
 
   private clearCgaVram(bus: Bus8086): void {
-    for (let i = 0; i < 80 * 25; i++) {
-      bus.writeByte(VRAM_START + i * 2, 0x20);
-      bus.writeByte(VRAM_START + i * 2 + 1, 0x07);
-    }
+    bus.fillBytesPhys(VRAM_START, 80 * 25 * 2, new Uint8Array([0x20, 0x07]));
     this.cursorRow = 0;
     this.cursorCol = 0;
   }
 
   private scrollUp(bus: Bus8086): void {
-    for (let r = 1; r < 25; r++) {
-      for (let c = 0; c < 80; c++) {
-        const src = VRAM_START + (r * 80 + c) * 2;
-        const dst = VRAM_START + ((r - 1) * 80 + c) * 2;
-        bus.writeByte(dst, bus.readByte(src));
-        bus.writeByte(dst + 1, bus.readByte(src + 1));
-      }
-    }
-    for (let c = 0; c < 80; c++) {
-      const dst = VRAM_START + (24 * 80 + c) * 2;
-      bus.writeByte(dst, 0x20);
-      bus.writeByte(dst + 1, 0x07);
-    }
+    // Rows 1..24 move up one row (memmove: the ranges overlap by design),
+    // then the last row is blanked.
+    bus.moveBytesPhys(VRAM_START, VRAM_START + 80 * 2, 24 * 80 * 2);
+    bus.fillBytesPhys(VRAM_START + 24 * 80 * 2, 80 * 2, new Uint8Array([0x20, 0x07]));
     this.cursorRow = 24;
   }
 

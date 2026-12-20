@@ -344,10 +344,7 @@ export class Bus8086 {
           needsPrefetch: { lba: lbaStart, count }
         };
       }
-      let off = destOff & 0xffff;
-      for (let i = 0; i < data.length; i++) {
-        this.writeSegByte(destSeg, (off + i) & 0xffff, data[i]);
-      }
+      this.writeBytesSeg(destSeg, destOff, data);
       return { ok: true, status: 0x00, sectorsTransferred: count };
     }
 
@@ -359,21 +356,19 @@ export class Bus8086 {
     }
     const lbaStart = this.chsToLba(cylinder, head, sector, 0);
     const secSize = this.geometry.sectorSize;
-    let transferred = 0;
-    let off = destOff & 0xffff;
-
-    for (let i = 0; i < count; i++) {
-      const byteStart = (lbaStart + i) * secSize;
-      if (byteStart < 0 || byteStart + secSize > this.disk.length) {
-        return { ok: false, status: 0x04, sectorsTransferred: transferred };
-      }
-      for (let b = 0; b < secSize; b++) {
-        this.writeSegByte(destSeg, (off + b) & 0xffff, this.disk[byteStart + b]);
-      }
-      off = (off + secSize) & 0xffff;
-      transferred++;
+    let valid = 0;
+    while (valid < count) {
+      const byteStart = (lbaStart + valid) * secSize;
+      if (byteStart < 0 || byteStart + secSize > this.disk.length) break;
+      valid++;
     }
-    return { ok: true, status: 0x00, sectorsTransferred: transferred };
+    if (valid > 0) {
+      this.writeBytesSeg(destSeg, destOff, this.disk.subarray(lbaStart * secSize, (lbaStart + valid) * secSize));
+    }
+    if (valid < count) {
+      return { ok: false, status: 0x04, sectorsTransferred: valid };
+    }
+    return { ok: true, status: 0x00, sectorsTransferred: valid };
   }
 
   writeSectors(
@@ -409,11 +404,7 @@ export class Bus8086 {
           needsPrefetch: { lba: lbaStart, count }
         };
       }
-      const buf = new Uint8Array(count * DRIVE_C_GEOMETRY.sectorSize);
-      const off = srcOff & 0xffff;
-      for (let i = 0; i < buf.length; i++) {
-        buf[i] = this.readSegByte(srcSeg, (off + i) & 0xffff);
-      }
+      const buf = this.readBytesSeg(srcSeg, srcOff, count * DRIVE_C_GEOMETRY.sectorSize);
       this.driveC.writeSectorsSync(lbaStart, count, buf);
       return { ok: true, status: 0x00, sectorsTransferred: count };
     }
@@ -426,22 +417,20 @@ export class Bus8086 {
     }
     const lbaStart = this.chsToLba(cylinder, head, sector, 0);
     const secSize = this.geometry.sectorSize;
-    let transferred = 0;
-    let off = srcOff & 0xffff;
-
-    for (let i = 0; i < count; i++) {
-      const byteStart = (lbaStart + i) * secSize;
-      if (byteStart < 0 || byteStart + secSize > this.disk.length) {
-        return { ok: false, status: 0x04, sectorsTransferred: transferred };
-      }
-      for (let b = 0; b < secSize; b++) {
-        this.disk[byteStart + b] = this.readSegByte(srcSeg, (off + b) & 0xffff);
-      }
-      this.diskPageDirty[Math.floor(byteStart / PAGE_SIZE)] = 1; // a 512 B sector never spans two 4 KB pages
-      off = (off + secSize) & 0xffff;
-      transferred++;
+    let valid = 0;
+    while (valid < count) {
+      const byteStart = (lbaStart + valid) * secSize;
+      if (byteStart < 0 || byteStart + secSize > this.disk.length) break;
+      valid++;
     }
-    return { ok: true, status: 0x00, sectorsTransferred: transferred };
+    if (valid > 0) {
+      const buf = this.readBytesSeg(srcSeg, srcOff, valid * secSize);
+      this.writeDiskBytes(lbaStart * secSize, buf);
+    }
+    if (valid < count) {
+      return { ok: false, status: 0x04, sectorsTransferred: valid };
+    }
+    return { ok: true, status: 0x00, sectorsTransferred: valid };
   }
 
   serializeBus(): BusSnapshot {
@@ -543,6 +532,119 @@ export class Bus8086 {
     const end = Math.min(start + PAGE_SIZE, this.disk.length);
     for (let i = start; i < end; i++) if (this.disk[i] !== 0) return false;
     return true;
+  }
+
+  // --- Block transfers (Phase C) ---
+  // These reproduce the per-byte semantics of readByte/writeByte exactly:
+  // 20-bit physical wrap, ROM-area write drops (when romWriteProtect is on),
+  // in-segment offset wrap for the Seg variants, and dirty-page marking.
+
+  private markRamRange(phys: number, len: number): void {
+    if (len <= 0) return;
+    const first = phys >> 12;
+    const last = (phys + len - 1) >> 12;
+    for (let p = first; p <= last; p++) this.ramPageDirty[p & 0xff] = 1;
+  }
+
+  /** Copy of len bytes at a physical address (wraps at 1 MB). */
+  readBytesPhys(phys: number, len: number): Uint8Array {
+    const out = new Uint8Array(len);
+    let done = 0;
+    let p = phys & 0xfffff;
+    while (done < len) {
+      const chunk = Math.min(len - done, RAM_SIZE - p);
+      out.set(this.ram.subarray(p, p + chunk), done);
+      done += chunk;
+      p = 0;
+    }
+    return out;
+  }
+
+  /** Write data at a physical address (wraps at 1 MB, ROM drops per range). */
+  writeBytesPhys(phys: number, data: Uint8Array): void {
+    let done = 0;
+    let p = phys & 0xfffff;
+    while (done < data.length) {
+      const chunk = Math.min(data.length - done, RAM_SIZE - p);
+      if (!this.romWriteProtect || p >= ROM_START) {
+        if (!this.romWriteProtect) {
+          this.ram.set(data.subarray(done, done + chunk), p);
+          this.markRamRange(p, chunk);
+        }
+        // romWriteProtect && p >= ROM_START: bytes are dropped, like writeByte
+      } else {
+        const writable = Math.min(chunk, ROM_START - p);
+        this.ram.set(data.subarray(done, done + writable), p);
+        this.markRamRange(p, writable);
+      }
+      done += chunk;
+      p = 0;
+    }
+  }
+
+  /** Block read at seg:off; the offset wraps inside the segment (64 KB). */
+  readBytesSeg(seg: number, off: number, len: number): Uint8Array {
+    const out = new Uint8Array(len);
+    const base = (seg & 0xffff) << 4;
+    let done = 0;
+    let o = off & 0xffff;
+    while (done < len) {
+      const chunk = Math.min(len - done, 0x10000 - o);
+      out.set(this.readBytesPhys(base + o, chunk), done);
+      done += chunk;
+      o = 0;
+    }
+    return out;
+  }
+
+  /** Block write at seg:off; the offset wraps inside the segment (64 KB). */
+  writeBytesSeg(seg: number, off: number, data: Uint8Array): void {
+    const base = (seg & 0xffff) << 4;
+    let done = 0;
+    let o = off & 0xffff;
+    while (done < data.length) {
+      const chunk = Math.min(data.length - done, 0x10000 - o);
+      this.writeBytesPhys(base + o, data.subarray(done, done + chunk));
+      done += chunk;
+      o = 0;
+    }
+  }
+
+  /** Fill len bytes at a physical address with a repeating 1- or 2-byte
+   *  pattern (pattern phase is relative to the fill start). Caller must
+   *  guarantee the range does not intersect the ROM area. */
+  /** Move len bytes inside RAM (memmove semantics — overlap-safe), marking
+   *  the destination pages dirty. Caller guarantees no 1 MB wrap and no ROM
+   *  destination. */
+  moveBytesPhys(dst: number, src: number, len: number): void {
+    this.ram.copyWithin(dst, src, src + len);
+    this.markRamRange(dst, len);
+  }
+
+  fillBytesPhys(phys: number, len: number, pattern: Uint8Array): void {
+    let p = phys & 0xfffff;
+    let done = 0;
+    while (done < len) {
+      const chunk = Math.min(len - done, RAM_SIZE - p);
+      if (pattern.length === 1) {
+        this.ram.fill(pattern[0], p, p + chunk);
+      } else {
+        // 2-byte pattern (STOSW): phase follows the fill-relative index.
+        let i = 0;
+        if ((done & 1) === 1 && chunk > 0) {
+          this.ram[p] = pattern[1];
+          i = 1;
+        }
+        for (; i + 1 < chunk; i += 2) {
+          this.ram[p + i] = pattern[0];
+          this.ram[p + i + 1] = pattern[1];
+        }
+        if (i < chunk) this.ram[p + i] = pattern[0];
+      }
+      this.markRamRange(p, chunk);
+      done += chunk;
+      p = 0;
+    }
   }
 
   /** Restore RAM and the A: disk from stored pages. Pages absent from the
