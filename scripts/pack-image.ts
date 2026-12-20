@@ -73,6 +73,11 @@ function main() {
   const kernel = fs.readFileSync(path.join(BUILD_DIR, "doskernel.bin"));
   const helloCom = fs.readFileSync(path.join(BUILD_DIR, "hello.com"));
   const tbasicCom = fs.readFileSync(path.join(BUILD_DIR, "tbasic.com"));
+  // The genuine MS-DOS 1.25 command interpreter, vendored under toolchain/bin
+  // (see toolchain/bin/README.md). COMMAND.COM reloads its transient part
+  // from A:\COMMAND.COM; without it on the floppy it stops at
+  // "Insert DOS disk in drive A".
+  const commandCom = fs.readFileSync(path.join(ROOT_DIR, "toolchain", "bin", "COMMAND.COM"));
 
   if (boot.length !== 512) {
     throw new Error(`Invalid boot.bin size: ${boot.length} (expected 512)`);
@@ -105,7 +110,7 @@ function main() {
         "--------------------------------\r\n" +
         "CPU: Intel 8086 (16-bit real mode, 1 MB segmented bus)\r\n" +
         "Disk: 160 KB FAT12 virtual floppy\r\n" +
-        "Try: DIR, VER, MEM, TYPE MSDOS.TXT, HELLO\r\n"
+        "Try: DIR, VER, MEM, TYPE MSDOS.TXT, HELLO, COMMAND\r\n"
       )
     },
     {
@@ -132,6 +137,11 @@ function main() {
       name: "TBASIC.COM",
       attr: 0x20,
       data: tbasicCom
+    },
+    {
+      name: "COMMAND.COM",
+      attr: 0x20,
+      data: commandCom
     }
   ];
 
