@@ -1,0 +1,451 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>MS-DOS 8086 — Cloudflare Workers Terminal</title>
+  <style>
+    :root {
+      color-scheme: dark;
+      --bg: #070b09;
+      --panel: #0d1410;
+      --border: #1e3326;
+      --phosphor: #33ff66;
+      --phosphor-dim: #1c8c38;
+      --amber: #ffb000;
+      --danger: #ff4d4d;
+      --text-muted: #7aa384;
+      --font-mono: ui-monospace, "Cascadia Mono", "IBM Plex Mono", "SFMono-Regular", Menlo, Consolas, monospace;
+    }
+
+    * { box-sizing: border-box; }
+
+    body {
+      margin: 0;
+      min-height: 100dvh;
+      background: radial-gradient(circle at top, #0f1c14 0%, var(--bg) 70%);
+      color: var(--phosphor);
+      font-family: var(--font-mono);
+      display: flex;
+      flex-direction: column;
+      padding: 16px;
+      gap: 12px;
+    }
+
+    header, footer {
+      background: var(--panel);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 10px 14px;
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+    }
+
+    .brand {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      font-weight: 700;
+      letter-spacing: 0.04em;
+    }
+
+    .badge {
+      font-size: 12px;
+      padding: 2px 8px;
+      border-radius: 999px;
+      border: 1px solid var(--border);
+      background: #08100c;
+      color: var(--text-muted);
+    }
+    .badge.ok { color: var(--phosphor); border-color: var(--phosphor-dim); }
+    .badge.warn { color: var(--amber); border-color: #664400; }
+    .badge.err { color: var(--danger); border-color: #661919; }
+
+    .controls {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 8px;
+    }
+
+    label {
+      font-size: 12px;
+      color: var(--text-muted);
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+    }
+
+    input[type="text"] {
+      background: #050806;
+      color: var(--phosphor);
+      border: 1px solid var(--border);
+      border-radius: 6px;
+      padding: 5px 8px;
+      font-family: inherit;
+      font-size: 13px;
+      width: 130px;
+    }
+
+    button {
+      background: #102016;
+      color: var(--phosphor);
+      border: 1px solid var(--border);
+      border-radius: 6px;
+      padding: 5px 10px;
+      font-family: inherit;
+      font-size: 12px;
+      cursor: pointer;
+      transition: background 0.15s ease, border-color 0.15s ease;
+    }
+    button:hover { background: #173021; border-color: var(--phosphor-dim); }
+    button:active { transform: translateY(1px); }
+    button.danger { color: var(--danger); border-color: #552222; }
+    button.danger:hover { background: #261010; border-color: var(--danger); }
+
+    main {
+      flex: 1;
+      display: flex;
+      flex-direction: column;
+      min-height: 0;
+    }
+
+    #terminal {
+      flex: 1;
+      min-height: 420px;
+      max-height: 70dvh;
+      background: #030604;
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 16px;
+      overflow-y: auto;
+      white-space: pre-wrap;
+      word-break: break-word;
+      font-size: 15px;
+      line-height: 1.4;
+      box-shadow: inset 0 0 40px rgba(0, 255, 102, 0.04);
+      outline: none;
+      cursor: text;
+    }
+
+    #terminal:focus {
+      border-color: var(--phosphor-dim);
+      box-shadow: inset 0 0 40px rgba(0, 255, 102, 0.08), 0 0 0 1px var(--phosphor-dim);
+    }
+
+    .cursor {
+      display: inline-block;
+      width: 9px;
+      height: 1.1em;
+      background: var(--phosphor);
+      vertical-align: text-bottom;
+      animation: blink 1s steps(1) infinite;
+    }
+
+    @keyframes blink {
+      0%, 49% { opacity: 1; }
+      50%, 100% { opacity: 0; }
+    }
+
+    .telemetry {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 14px;
+      font-size: 12px;
+      color: var(--text-muted);
+    }
+    .telemetry b { color: var(--phosphor); font-weight: 600; }
+    .hint { font-size: 12px; color: var(--text-muted); }
+  </style>
+</head>
+<body>
+  <header>
+    <div class="brand">
+      <span>MS-DOS 8086</span>
+      <span id="connBadge" class="badge warn">CONNECTING</span>
+      <span id="vmBadge" class="badge">BOOTING</span>
+    </div>
+
+    <div class="controls">
+      <label>
+        Session:
+        <input id="sessionInput" type="text" value="default" maxlength="64" />
+      </label>
+      <button id="switchBtn" type="button">Switch</button>
+      <button type="button" data-cmd="HELP&#13;">HELP</button>
+      <button type="button" data-cmd="DIR&#13;">DIR</button>
+      <button type="button" data-cmd="VER&#13;">VER</button>
+      <button type="button" data-cmd="TYPE README.TXT&#13;">README</button>
+      <button type="button" data-cmd="HELLO&#13;">HELLO.COM</button>
+      <button id="ctrlCBtn" type="button" class="danger">Ctrl+C</button>
+      <button id="resetBtn" type="button" class="danger">Reset</button>
+    </div>
+  </header>
+
+  <main>
+    <div id="terminal" tabindex="0" role="textbox" aria-label="MS-DOS 8086 Terminal"></div>
+  </main>
+
+  <footer>
+    <div class="telemetry" id="telemetry">
+      <span>CS:IP <b id="tCsIp">0000:0000</b></span>
+      <span>SS:SP <b id="tSsSp">0000:0000</b></span>
+      <span>AX <b id="tAx">0000</b></span>
+      <span>BX <b id="tBx">0000</b></span>
+      <span>CX <b id="tCx">0000</b></span>
+      <span>DX <b id="tDx">0000</b></span>
+      <span>FLAGS <b id="tFlags">0002</b></span>
+      <span>CYCLES <b id="tCycles">0</b></span>
+    </div>
+    <div class="hint">Click terminal &amp; type • Up/Down: command history • Ctrl+C: break</div>
+  </footer>
+
+  <script>
+    const termEl = document.getElementById("terminal");
+    const connBadge = document.getElementById("connBadge");
+    const vmBadge = document.getElementById("vmBadge");
+    const sessionInput = document.getElementById("sessionInput");
+
+    const params = new URLSearchParams(location.search);
+    let sessionId = (params.get("session") || "default").replace(/[^A-Za-z0-9_-]/g, "") || "default";
+    sessionInput.value = sessionId;
+
+    let screenText = "";
+    let ws = null;
+    let reconnectAttempt = 0;
+    let reconnectTimer = null;
+    let currentLine = "";
+    const cmdHistory = [];
+    let historyIndex = -1;
+
+    function renderTerminal() {
+      termEl.textContent = screenText;
+      const cur = document.createElement("span");
+      cur.className = "cursor";
+      termEl.appendChild(cur);
+      termEl.scrollTop = termEl.scrollHeight;
+    }
+
+    function applyOutput(chunk) {
+      if (!chunk) return;
+      for (let i = 0; i < chunk.length; i++) {
+        if (chunk.startsWith("\x1b[2J\x1b[H", i)) {
+          screenText = "";
+          i += 6;
+          continue;
+        }
+        if (chunk.startsWith("\x1b[2J", i)) {
+          screenText = "";
+          i += 3;
+          continue;
+        }
+        const ch = chunk[i];
+        if (ch === "\r") continue;
+        if (ch === "\x08") {
+          screenText = screenText.slice(0, -1);
+          continue;
+        }
+        screenText += ch;
+      }
+      if (screenText.length > 24000) {
+        screenText = screenText.slice(-24000);
+      }
+      renderTerminal();
+    }
+
+    function updateTelemetry(s) {
+      if (!s) return;
+      document.getElementById("tCsIp").textContent = `${s.cs}:${s.ip}`;
+      document.getElementById("tSsSp").textContent = `${s.ss}:${s.sp}`;
+      document.getElementById("tAx").textContent = s.ax;
+      document.getElementById("tBx").textContent = s.bx;
+      document.getElementById("tCx").textContent = s.cx;
+      document.getElementById("tDx").textContent = s.dx;
+      document.getElementById("tFlags").textContent = s.flags;
+      document.getElementById("tCycles").textContent = String(s.cycles);
+
+      if (s.lastError) {
+        vmBadge.textContent = `ERR: ${s.lastError}`;
+        vmBadge.className = "badge err";
+      } else if (s.halted) {
+        vmBadge.textContent = "HALTED";
+        vmBadge.className = "badge err";
+      } else if (s.waitingForInput) {
+        vmBadge.textContent = "READY (INT 16h)";
+        vmBadge.className = "badge ok";
+      } else {
+        vmBadge.textContent = "RUNNING";
+        vmBadge.className = "badge warn";
+      }
+    }
+
+    function connectWs() {
+      if (reconnectTimer) clearTimeout(reconnectTimer);
+      if (ws) {
+        ws.onclose = null;
+        ws.close();
+      }
+
+      const proto = location.protocol === "https:" ? "wss:" : "ws:";
+      const url = `${proto}//${location.host}/api/session/${encodeURIComponent(sessionId)}/ws`;
+      connBadge.textContent = "CONNECTING";
+      connBadge.className = "badge warn";
+
+      ws = new WebSocket(url);
+
+      ws.onopen = () => {
+        reconnectAttempt = 0;
+        connBadge.textContent = "WS ONLINE";
+        connBadge.className = "badge ok";
+        termEl.focus();
+      };
+
+      ws.onmessage = (ev) => {
+        const msg = JSON.parse(ev.data);
+        if (msg.type === "init" || msg.type === "reset") {
+          screenText = "";
+          applyOutput(msg.output || "");
+          updateTelemetry(msg.status);
+        } else if (msg.type === "output") {
+          applyOutput(msg.output || "");
+          updateTelemetry(msg.status);
+        } else if (msg.type === "pong") {
+          updateTelemetry(msg.status);
+        }
+      };
+
+      ws.onclose = () => {
+        connBadge.textContent = "RECONNECTING";
+        connBadge.className = "badge err";
+        const delay = Math.min(8000, 400 * Math.pow(2, reconnectAttempt++));
+        reconnectTimer = setTimeout(connectWs, delay);
+      };
+    }
+
+    async function sendPayload(payload) {
+      if (ws && ws.readyState === WebSocket.OPEN) {
+        ws.send(JSON.stringify(payload));
+        return;
+      }
+      const endpoint = payload.type === "reset" ? "reset" : "input";
+      const res = await fetch(`/api/session/${encodeURIComponent(sessionId)}/${endpoint}`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify(payload)
+      });
+      const json = await res.json();
+      if (json.ok) {
+        if (endpoint === "reset") screenText = "";
+        applyOutput(json.output || "");
+        updateTelemetry(json.status);
+      }
+    }
+
+    function sendText(text) {
+      sendPayload({ type: "input", data: text });
+    }
+
+    termEl.addEventListener("keydown", (e) => {
+      if (e.metaKey) return;
+
+      if (e.ctrlKey && (e.key === "c" || e.key === "C")) {
+        e.preventDefault();
+        currentLine = "";
+        sendPayload({ type: "key", ascii: 0x03, scancode: 0x2e });
+        return;
+      }
+
+      if (e.key === "Enter") {
+        e.preventDefault();
+        if (currentLine.trim()) {
+          cmdHistory.unshift(currentLine);
+          if (cmdHistory.length > 50) cmdHistory.pop();
+        }
+        historyIndex = -1;
+        currentLine = "";
+        sendPayload({ type: "key", ascii: 0x0d, scancode: 0x1c });
+        return;
+      }
+
+      if (e.key === "Backspace") {
+        e.preventDefault();
+        if (currentLine.length > 0) currentLine = currentLine.slice(0, -1);
+        sendPayload({ type: "key", ascii: 0x08, scancode: 0x0e });
+        return;
+      }
+
+      if (e.key === "ArrowUp") {
+        e.preventDefault();
+        if (cmdHistory.length === 0) return;
+        historyIndex = Math.min(cmdHistory.length - 1, historyIndex + 1);
+        const erase = "\x08".repeat(currentLine.length);
+        currentLine = cmdHistory[historyIndex];
+        sendText(erase + currentLine);
+        return;
+      }
+
+      if (e.key === "ArrowDown") {
+        e.preventDefault();
+        const erase = "\x08".repeat(currentLine.length);
+        if (historyIndex <= 0) {
+          historyIndex = -1;
+          currentLine = "";
+          if (erase) sendText(erase);
+        } else {
+          historyIndex--;
+          currentLine = cmdHistory[historyIndex];
+          sendText(erase + currentLine);
+        }
+        return;
+      }
+
+      if (e.key.length === 1 && !e.ctrlKey && !e.altKey) {
+        e.preventDefault();
+        currentLine += e.key;
+        sendText(e.key);
+      }
+    });
+
+    termEl.addEventListener("paste", (e) => {
+      e.preventDefault();
+      const text = e.clipboardData?.getData("text") || "";
+      if (text) sendText(text.replace(/\r?\n/g, "\r"));
+    });
+
+    document.querySelectorAll("button[data-cmd]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        sendText(btn.getAttribute("data-cmd"));
+        termEl.focus();
+      });
+    });
+
+    document.getElementById("ctrlCBtn").addEventListener("click", () => {
+      currentLine = "";
+      sendPayload({ type: "key", ascii: 0x03, scancode: 0x2e });
+      termEl.focus();
+    });
+
+    document.getElementById("resetBtn").addEventListener("click", () => {
+      currentLine = "";
+      sendPayload({ type: "reset" });
+      termEl.focus();
+    });
+
+    document.getElementById("switchBtn").addEventListener("click", () => {
+      const next = sessionInput.value.replace(/[^A-Za-z0-9_-]/g, "") || "default";
+      sessionId = next;
+      history.replaceState(null, "", `?session=${encodeURIComponent(sessionId)}`);
+      screenText = "";
+      currentLine = "";
+      renderTerminal();
+      connectWs();
+    });
+
+    renderTerminal();
+    connectWs();
+  </script>
+</body>
+</html>

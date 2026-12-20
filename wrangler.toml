@@ -1,0 +1,21 @@
+name = "msdos-8086"
+main = "src/index.ts"
+compatibility_date = "2025-12-01"
+
+[assets]
+directory = "./public"
+binding = "ASSETS"
+
+[observability]
+enabled = true
+
+[observability.traces]
+enabled = true
+
+[[durable_objects.bindings]]
+name = "DOS_TERMINAL"
+class_name = "DosTerminalDO"
+
+[[migrations]]
+tag = "v1"
+new_sqlite_classes = ["DosTerminalDO"]
