@@ -1,3 +1,5 @@
+import { DRIVE_C_GEOMETRY, type R2DriveC } from "./r2-drive.js";
+
 export const RAM_SIZE = 0x100000; // 1 MB (20-bit address space)
 export const CONVENTIONAL_END = 0xa0000; // 640 KB
 export const VRAM_START = 0xb8000; // CGA text VRAM
@@ -22,6 +24,7 @@ export interface DiskTransferResult {
   ok: boolean;
   status: number; // BIOS INT 13h status (0x00 = OK, 0x04 = sector not found, 0x0C = invalid media/drive)
   sectorsTransferred: number;
+  needsPrefetch?: { lba: number; count: number };
 }
 
 export interface BusSnapshot {
@@ -97,6 +100,7 @@ export class Bus8086 {
   private portHandlers = new Map<number, IoPortHandler>();
   private portLatches = new Map<number, number>();
   private disk: Uint8Array | null = null;
+  private driveC: R2DriveC | null = null;
   private geometry: DiskGeometry = {
     sectorsPerTrack: 8,
     heads: 1,
@@ -123,6 +127,10 @@ export class Bus8086 {
     }
     // COM1 LSR (0x3FD): transmitter holding register empty (0x20) + shift empty (0x40)
     this.portLatches.set(0x3fd, 0x60);
+    // Virtual IDE/ATA status port (0x1F7): RDY (0x40) + DSC (0x10) when Drive C: attached
+    this.portHandlers.set(0x1f7, {
+      inByte: () => (this.driveC ? 0x50 : 0x00)
+    });
   }
 
   reset(): void {
@@ -237,12 +245,29 @@ export class Bus8086 {
     return this.disk;
   }
 
-  getGeometry(): DiskGeometry {
+  attachDriveC(driveC: R2DriveC | null): void {
+    this.driveC = driveC;
+  }
+
+  getDriveC(): R2DriveC | null {
+    return this.driveC;
+  }
+
+  getGeometry(drive = 0): DiskGeometry {
+    if (drive === 0x80) {
+      return {
+        sectorsPerTrack: DRIVE_C_GEOMETRY.sectorsPerTrack,
+        heads: DRIVE_C_GEOMETRY.heads,
+        cylinders: DRIVE_C_GEOMETRY.cylinders,
+        sectorSize: DRIVE_C_GEOMETRY.sectorSize
+      };
+    }
     return { ...this.geometry };
   }
 
-  chsToLba(cylinder: number, head: number, sector: number): number {
-    return (cylinder * this.geometry.heads + head) * this.geometry.sectorsPerTrack + (sector - 1);
+  chsToLba(cylinder: number, head: number, sector: number, drive = 0): number {
+    const geom = this.getGeometry(drive);
+    return (cylinder * geom.heads + head) * geom.sectorsPerTrack + (sector - 1);
   }
 
   readSectors(
@@ -254,13 +279,45 @@ export class Bus8086 {
     destSeg: number,
     destOff: number
   ): DiskTransferResult {
+    if (drive === 0x80) {
+      if (!this.driveC) {
+        return { ok: false, status: 0x01, sectorsTransferred: 0 };
+      }
+      if (
+        sector < 1 ||
+        sector > DRIVE_C_GEOMETRY.sectorsPerTrack ||
+        head >= DRIVE_C_GEOMETRY.heads ||
+        cylinder >= DRIVE_C_GEOMETRY.cylinders
+      ) {
+        return { ok: false, status: 0x04, sectorsTransferred: 0 };
+      }
+      const lbaStart = this.chsToLba(cylinder, head, sector, 0x80);
+      if (lbaStart < 0 || lbaStart + count > DRIVE_C_GEOMETRY.totalSectors) {
+        return { ok: false, status: 0x04, sectorsTransferred: 0 };
+      }
+      const data = this.driveC.readSectorsSync(lbaStart, count);
+      if (!data) {
+        return {
+          ok: false,
+          status: 0x00,
+          sectorsTransferred: 0,
+          needsPrefetch: { lba: lbaStart, count }
+        };
+      }
+      let off = destOff & 0xffff;
+      for (let i = 0; i < data.length; i++) {
+        this.writeSegByte(destSeg, (off + i) & 0xffff, data[i]);
+      }
+      return { ok: true, status: 0x00, sectorsTransferred: count };
+    }
+
     if (drive !== 0 || !this.disk) {
       return { ok: false, status: 0x01, sectorsTransferred: 0 };
     }
     if (sector < 1 || sector > this.geometry.sectorsPerTrack || head >= this.geometry.heads) {
       return { ok: false, status: 0x04, sectorsTransferred: 0 };
     }
-    const lbaStart = this.chsToLba(cylinder, head, sector);
+    const lbaStart = this.chsToLba(cylinder, head, sector, 0);
     const secSize = this.geometry.sectorSize;
     let transferred = 0;
     let off = destOff & 0xffff;
@@ -288,13 +345,46 @@ export class Bus8086 {
     srcSeg: number,
     srcOff: number
   ): DiskTransferResult {
+    if (drive === 0x80) {
+      if (!this.driveC) {
+        return { ok: false, status: 0x01, sectorsTransferred: 0 };
+      }
+      if (
+        sector < 1 ||
+        sector > DRIVE_C_GEOMETRY.sectorsPerTrack ||
+        head >= DRIVE_C_GEOMETRY.heads ||
+        cylinder >= DRIVE_C_GEOMETRY.cylinders
+      ) {
+        return { ok: false, status: 0x04, sectorsTransferred: 0 };
+      }
+      const lbaStart = this.chsToLba(cylinder, head, sector, 0x80);
+      if (lbaStart < 0 || lbaStart + count > DRIVE_C_GEOMETRY.totalSectors) {
+        return { ok: false, status: 0x04, sectorsTransferred: 0 };
+      }
+      if (!this.driveC.hasAllSectorsCached(lbaStart, count)) {
+        return {
+          ok: false,
+          status: 0x00,
+          sectorsTransferred: 0,
+          needsPrefetch: { lba: lbaStart, count }
+        };
+      }
+      const buf = new Uint8Array(count * DRIVE_C_GEOMETRY.sectorSize);
+      const off = srcOff & 0xffff;
+      for (let i = 0; i < buf.length; i++) {
+        buf[i] = this.readSegByte(srcSeg, (off + i) & 0xffff);
+      }
+      this.driveC.writeSectorsSync(lbaStart, count, buf);
+      return { ok: true, status: 0x00, sectorsTransferred: count };
+    }
+
     if (drive !== 0 || !this.disk) {
       return { ok: false, status: 0x01, sectorsTransferred: 0 };
     }
     if (sector < 1 || sector > this.geometry.sectorsPerTrack || head >= this.geometry.heads) {
       return { ok: false, status: 0x04, sectorsTransferred: 0 };
     }
-    const lbaStart = this.chsToLba(cylinder, head, sector);
+    const lbaStart = this.chsToLba(cylinder, head, sector, 0);
     const secSize = this.geometry.sectorSize;
     let transferred = 0;
     let off = srcOff & 0xffff;

@@ -3,12 +3,20 @@ import { Bus8086, type BusSnapshot } from "./bus8086.js";
 import { CPU8086, type CpuSnapshot } from "./cpu8086.js";
 import { BiosHLE, type BiosSnapshot } from "./bios.js";
 import { getDosBootImage } from "./dos-image.js";
+import {
+  ETagConflictError,
+  R2DriveC,
+  type R2DriveMetrics,
+  type R2DriveSnapshot
+} from "./r2-drive.js";
 
 export const MAX_STEPS_PER_SLICE = 50_000;
+const MAX_PREFETCHES_PER_SLICE = 64;
 const MAX_TERM_HISTORY = 16_384;
 
 export interface Env {
   DOS_TERMINAL: DurableObjectNamespace<DosTerminalDO>;
+  DOS_DRIVE_C: R2Bucket;
   ASSETS: Fetcher;
 }
 
@@ -26,12 +34,15 @@ export interface MachineStatus {
   halted: boolean;
   waitingForInput: boolean;
   lastError: string | null;
+  driveC: R2DriveMetrics;
 }
 
 interface PersistedSnapshot {
+  sessionId: string;
   cpu: CpuSnapshot;
   bus: BusSnapshot;
   bios: BiosSnapshot;
+  driveC: R2DriveSnapshot;
 }
 
 function hex4(n: number): string {
@@ -42,10 +53,16 @@ export class DosTerminalDO extends DurableObject<Env> {
   private bus = new Bus8086();
   private cpu = new CPU8086();
   private bios = new BiosHLE();
+  private driveC: R2DriveC;
+  private sessionId: string;
   private termHistory = "";
+  private initialized = false;
 
   constructor(ctx: DurableObjectState, env: Env) {
     super(ctx, env);
+    this.sessionId = ctx.id.toString();
+    this.driveC = new R2DriveC(env.DOS_DRIVE_C, this.sessionId, { mode: "overlay" });
+    this.bus.attachDriveC(this.driveC);
     this.cpu.onBiosTrap = (vec, c, b) => this.bios.handleInterrupt(vec, c, b);
 
     ctx.blockConcurrencyWhile(async () => {
@@ -66,21 +83,38 @@ export class DosTerminalDO extends DurableObject<Env> {
 
       if (rows.length > 0) {
         const parsed = JSON.parse(rows[0].snapshot) as PersistedSnapshot;
+        this.sessionId = parsed.sessionId || this.sessionId;
+        this.driveC.setSessionId(this.sessionId);
         this.cpu.deserializeSnapshot(parsed.cpu);
         this.bus.deserializeBus(parsed.bus);
         this.bios.deserializeBios(parsed.bios);
+        if (parsed.driveC) {
+          this.driveC.deserializeState(parsed.driveC);
+        }
+        this.bus.attachDriveC(this.driveC);
         this.termHistory = rows[0].term_history;
-      } else {
-        this.bootFresh();
-        this.runSlice();
-        this.persistState();
+        this.initialized = true;
       }
     });
+  }
+
+  private async ensureInitialized(sessionId?: string): Promise<void> {
+    if (sessionId && sessionId !== this.sessionId) {
+      this.sessionId = sessionId;
+      this.driveC.setSessionId(sessionId);
+    }
+    if (!this.initialized) {
+      this.initialized = true;
+      this.bootFresh();
+      await this.runSliceAsync();
+      this.persistState();
+    }
   }
 
   private bootFresh(): void {
     this.termHistory = "";
     this.bus.loadDisk(getDosBootImage());
+    this.bus.attachDriveC(this.driveC);
     this.bios.boot(this.cpu, this.bus);
   }
 
@@ -98,22 +132,61 @@ export class DosTerminalDO extends DurableObject<Env> {
     }
   }
 
-  private runSlice(): string {
+  private async runSliceAsync(): Promise<string> {
+    let prefetches = 0;
     for (let i = 0; i < MAX_STEPS_PER_SLICE; i++) {
       if (this.cpu.halted) break;
       if (this.cpu.waitingForInput && !this.bios.hasPendingKeys()) break;
+
       this.cpu.step(this.bus);
+
+      if (this.bios.pendingDiskPrefetch) {
+        if (prefetches >= MAX_PREFETCHES_PER_SLICE) break;
+        const req = this.bios.pendingDiskPrefetch;
+        this.bios.pendingDiskPrefetch = null;
+        await this.driveC.prefetchSectors(req.lba, req.count);
+        prefetches++;
+      }
     }
+
     const output = this.bios.drainOutput();
     this.appendHistory(output);
+
+    try {
+      await this.driveC.flush();
+    } catch (err) {
+      if (err instanceof ETagConflictError) {
+        this.cpu.lastError = err.message;
+      } else {
+        throw err;
+      }
+    }
+
+    const m = this.driveC.getMetrics();
+    console.log(
+      JSON.stringify({
+        event: "dos_slice",
+        sessionId: this.sessionId,
+        cycles: this.cpu.cycles,
+        prefetches,
+        r2Hits: m.cacheHits,
+        r2Misses: m.cacheMisses,
+        sectorsRead: m.sectorsRead,
+        sectorsWritten: m.sectorsWritten,
+        r2LatencyMs: m.r2LatencyMs
+      })
+    );
+
     return output;
   }
 
   private persistState(): void {
     const snap: PersistedSnapshot = {
+      sessionId: this.sessionId,
       cpu: this.cpu.serializeSnapshot(),
       bus: this.bus.serializeBus(),
-      bios: this.bios.serializeBios()
+      bios: this.bios.serializeBios(),
+      driveC: this.driveC.serializeState()
     };
     this.ctx.storage.sql.exec(
       `INSERT INTO machine_state (id, snapshot, term_history, updated_at)
@@ -148,7 +221,8 @@ export class DosTerminalDO extends DurableObject<Env> {
       cycles: this.cpu.cycles,
       halted: this.cpu.halted,
       waitingForInput: this.cpu.waitingForInput,
-      lastError: this.cpu.lastError
+      lastError: this.cpu.lastError,
+      driveC: this.driveC.getMetrics()
     };
   }
 
@@ -163,14 +237,21 @@ export class DosTerminalDO extends DurableObject<Env> {
     }
   }
 
-  async sendInput(text: string, ascii?: number, scancode?: number): Promise<{ output: string; status: MachineStatus }> {
+  async sendInput(
+    sessionId: string,
+    text: string,
+    ascii?: number,
+    scancode?: number
+  ): Promise<{ output: string; status: MachineStatus }> {
+    await this.ensureInitialized(sessionId);
+
     if (typeof ascii === "number") {
       this.bios.enqueueKey(ascii, scancode);
     } else if (text.length > 0) {
       this.bios.enqueueAscii(text);
     }
 
-    const output = this.runSlice();
+    const output = await this.runSliceAsync();
     this.persistState();
     await this.maybeScheduleAlarm();
 
@@ -179,9 +260,13 @@ export class DosTerminalDO extends DurableObject<Env> {
     return { output, status };
   }
 
-  async resetMachine(): Promise<{ output: string; status: MachineStatus }> {
+  async resetMachine(sessionId: string): Promise<{ output: string; status: MachineStatus }> {
+    this.sessionId = sessionId;
+    this.driveC.setSessionId(sessionId);
+    this.initialized = true;
     this.bootFresh();
-    const output = this.runSlice();
+
+    const output = await this.runSliceAsync();
     this.persistState();
     await this.maybeScheduleAlarm();
 
@@ -190,7 +275,35 @@ export class DosTerminalDO extends DurableObject<Env> {
     return { output, status };
   }
 
-  async getStatus(): Promise<MachineStatus> {
+  async flushDrive(
+    sessionId: string
+  ): Promise<{ flushedBlocks: number; generation: number; etag: string | null; status: MachineStatus }> {
+    await this.ensureInitialized(sessionId);
+    const res = await this.driveC.flush();
+    this.persistState();
+    const status = this.getStatusPayload();
+    this.broadcast({ type: "status", status });
+    return { ...res, status };
+  }
+
+  async resetDrive(sessionId: string): Promise<{ output: string; status: MachineStatus }> {
+    this.sessionId = sessionId;
+    this.driveC.setSessionId(sessionId);
+    await this.driveC.resetDrive();
+    this.initialized = true;
+    this.bootFresh();
+
+    const output = await this.runSliceAsync();
+    this.persistState();
+    await this.maybeScheduleAlarm();
+
+    const status = this.getStatusPayload();
+    this.broadcast({ type: "reset", output: this.termHistory, status });
+    return { output, status };
+  }
+
+  async getStatus(sessionId: string): Promise<MachineStatus> {
+    await this.ensureInitialized(sessionId);
     return this.getStatusPayload();
   }
 
@@ -199,6 +312,9 @@ export class DosTerminalDO extends DurableObject<Env> {
     if (upgrade?.toLowerCase() !== "websocket") {
       return new Response("Expected WebSocket upgrade", { status: 426 });
     }
+
+    const reqSession = request.headers.get("X-Session-Id") || undefined;
+    await this.ensureInitialized(reqSession);
 
     const pair = new WebSocketPair();
     const [client, server] = Object.values(pair);
@@ -215,7 +331,7 @@ export class DosTerminalDO extends DurableObject<Env> {
     return new Response(null, { status: 101, webSocket: client });
   }
 
-  override async webSocketMessage(_ws: WebSocket, message: string | ArrayBuffer): Promise<void> {
+  override async webSocketMessage(ws: WebSocket, message: string | ArrayBuffer): Promise<void> {
     const raw = typeof message === "string" ? message : new TextDecoder().decode(message);
     try {
       const parsed = JSON.parse(raw) as {
@@ -225,23 +341,31 @@ export class DosTerminalDO extends DurableObject<Env> {
         scancode?: number;
       };
       if (parsed.type === "reset") {
-        await this.resetMachine();
+        await this.resetMachine(this.sessionId);
+        return;
+      }
+      if (parsed.type === "flush") {
+        await this.flushDrive(this.sessionId);
+        return;
+      }
+      if (parsed.type === "reset-drive") {
+        await this.resetDrive(this.sessionId);
         return;
       }
       if (parsed.type === "key" && typeof parsed.ascii === "number") {
-        await this.sendInput("", parsed.ascii, parsed.scancode);
+        await this.sendInput(this.sessionId, "", parsed.ascii, parsed.scancode);
         return;
       }
       if (parsed.type === "input" && typeof parsed.data === "string") {
-        await this.sendInput(parsed.data);
+        await this.sendInput(this.sessionId, parsed.data);
         return;
       }
       if (parsed.type === "ping") {
-        _ws.send(JSON.stringify({ type: "pong", status: this.getStatusPayload() }));
+        ws.send(JSON.stringify({ type: "pong", status: this.getStatusPayload() }));
         return;
       }
     } catch {
-      await this.sendInput(raw);
+      await this.sendInput(this.sessionId, raw);
     }
   }
 
@@ -262,7 +386,7 @@ export class DosTerminalDO extends DurableObject<Env> {
   }
 
   override async alarm(): Promise<void> {
-    const output = this.runSlice();
+    const output = await this.runSliceAsync();
     this.persistState();
     const status = this.getStatusPayload();
     if (output || this.cpu.halted || this.cpu.waitingForInput) {

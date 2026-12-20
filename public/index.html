@@ -167,6 +167,7 @@
       <span>MS-DOS 8086</span>
       <span id="connBadge" class="badge warn">CONNECTING</span>
       <span id="vmBadge" class="badge">BOOTING</span>
+      <span id="r2Badge" class="badge ok">C: R2</span>
     </div>
 
     <div class="controls">
@@ -176,10 +177,12 @@
       </label>
       <button id="switchBtn" type="button">Switch</button>
       <button type="button" data-cmd="HELP&#13;">HELP</button>
-      <button type="button" data-cmd="DIR&#13;">DIR</button>
+      <button type="button" data-cmd="DIR C:&#13;">DIR C:</button>
       <button type="button" data-cmd="VER&#13;">VER</button>
       <button type="button" data-cmd="TYPE README.TXT&#13;">README</button>
       <button type="button" data-cmd="HELLO&#13;">HELLO.COM</button>
+      <button id="flushBtn" type="button">Flush R2</button>
+      <button id="resetDriveBtn" type="button" class="danger">Reset C:</button>
       <button id="ctrlCBtn" type="button" class="danger">Ctrl+C</button>
       <button id="resetBtn" type="button" class="danger">Reset</button>
     </div>
@@ -199,6 +202,11 @@
       <span>DX <b id="tDx">0000</b></span>
       <span>FLAGS <b id="tFlags">0002</b></span>
       <span>CYCLES <b id="tCycles">0</b></span>
+      <span>C:HIT <b id="tHitRate">0%</b></span>
+      <span>R/W <b id="tSectorRW">0/0</b></span>
+      <span>DIRTY <b id="tDirty">0</b></span>
+      <span>GEN <b id="tGen">0</b></span>
+      <span>R2 <b id="tR2Ms">0ms</b></span>
     </div>
     <div class="hint">Click terminal &amp; type • Up/Down: command history • Ctrl+C: break</div>
   </footer>
@@ -267,6 +275,19 @@
       document.getElementById("tFlags").textContent = s.flags;
       document.getElementById("tCycles").textContent = String(s.cycles);
 
+      if (s.driveC) {
+        const total = s.driveC.cacheHits + s.driveC.cacheMisses;
+        const pct = total > 0 ? Math.round((s.driveC.cacheHits / total) * 100) : 0;
+        document.getElementById("tHitRate").textContent = `${pct}%`;
+        document.getElementById("tSectorRW").textContent = `${s.driveC.sectorsRead}/${s.driveC.sectorsWritten}`;
+        document.getElementById("tDirty").textContent = String(s.driveC.dirtyBlocks);
+        document.getElementById("tGen").textContent = String(s.driveC.generation);
+        document.getElementById("tR2Ms").textContent = `${s.driveC.r2LatencyMs}ms`;
+        const r2Badge = document.getElementById("r2Badge");
+        r2Badge.textContent = s.driveC.etagConflicts > 0 ? `C: R2 (ETAG ERR)` : `C: R2 (GEN ${s.driveC.generation})`;
+        r2Badge.className = s.driveC.etagConflicts > 0 ? "badge err" : "badge ok";
+      }
+
       if (s.lastError) {
         vmBadge.textContent = `ERR: ${s.lastError}`;
         vmBadge.className = "badge err";
@@ -312,7 +333,7 @@
         } else if (msg.type === "output") {
           applyOutput(msg.output || "");
           updateTelemetry(msg.status);
-        } else if (msg.type === "pong") {
+        } else if (msg.type === "status" || msg.type === "pong") {
           updateTelemetry(msg.status);
         }
       };
@@ -330,7 +351,12 @@
         ws.send(JSON.stringify(payload));
         return;
       }
-      const endpoint = payload.type === "reset" ? "reset" : "input";
+      const endpointMap = {
+        reset: "reset",
+        flush: "flush",
+        "reset-drive": "reset-drive"
+      };
+      const endpoint = endpointMap[payload.type] || "input";
       const res = await fetch(`/api/session/${encodeURIComponent(sessionId)}/${endpoint}`, {
         method: "POST",
         headers: { "content-type": "application/json" },
@@ -431,6 +457,18 @@
     document.getElementById("resetBtn").addEventListener("click", () => {
       currentLine = "";
       sendPayload({ type: "reset" });
+      termEl.focus();
+    });
+
+    document.getElementById("flushBtn").addEventListener("click", () => {
+      sendPayload({ type: "flush" });
+      termEl.focus();
+    });
+
+    document.getElementById("resetDriveBtn").addEventListener("click", () => {
+      if (!confirm("Reset Drive C: overlay and restore v1.25/bin base image?")) return;
+      currentLine = "";
+      sendPayload({ type: "reset-drive" });
       termEl.focus();
     });
 

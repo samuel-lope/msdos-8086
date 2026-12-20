@@ -1,55 +1,69 @@
-# MS-DOS 8086 no Cloudflare Workers (CPU 8086 + Durable Objects + WebSocket)
+# MS-DOS 8086 no Cloudflare Workers (CPU 8086 + Durable Objects + R2 Drive C:)
 
-Emulador completo de processador **Intel 8086** em TypeScript estrito (runtime V8), executando um binário MS-DOS montado a partir de código-fonte assembly (`boot.asm`, `doskernel.asm`, `hello.asm`) em imagem de disquete **FAT12 (160 KB)** dentro de um **Cloudflare Durable Object** com terminal interativo via WebSocket.
+Emulador completo de processador **Intel 8086** em TypeScript estrito (runtime V8), executando MS-DOS montado a partir de código-fonte assembly (`boot.asm`, `doskernel.asm`, `hello.asm`) com unidade **A:** (disquete 160 KB) e unidade **C:** persistente em **Cloudflare R2** (`DOS_DRIVE_C`, FAT12 1.44 MB) pré-populada com os binários de `microsoft/MS-DOS/tree/main/v1.25/bin`.
 
-## Arquitetura
+## Arquitetura & Geometria da Unidade C: (R2)
 
-- **Fase 1 (`toolchain/`, `scripts/`)**:
-  - `toolchain/asm8086.ts`: montador 8086 de duas passagens (compatível com sintaxe NASM 16-bit).
-  - `toolchain/asm/boot.asm`: setor de boot FAT12 (`0000:7C00`, assinatura `0x55AA`) que carrega 16 setores reservados (`LBA 1..16`) para `0060:0000` via `INT 13h`.
-  - `toolchain/asm/doskernel.asm`: núcleo MS-DOS + shell (`HELP`, `VER`, `DIR`, `TYPE`, `CLS`, `MEM`, `ECHO`, `REBOOT`), instalando `INT 20h` (`0000:0080`) e `INT 21h` (`0000:0084`) e executando binários `.COM` em `1000:0100` (com PSP em `1000:0000`).
-  - `scripts/build-dos.sh` + `scripts/pack-image.ts`: montam os `.asm`, validam tamanhos/`0x55AA`, geram `build/dos-boot.img` e empacotam em `src/dos-image.ts` (RLE + Base64 decodificados via `atob`, sem APIs Node).
-- **Fase 2 (`src/cpu8086.ts`, `src/bus8086.ts`, `src/bios.ts`)**:
-  - `Bus8086`: barramento de 20 bits (`((seg << 4) + off) & 0xFFFFF`), 640 KB RAM convencional, VRAM CGA (`0xB8000`), ROM BIOS protegida contra escrita (`0xF0000..0xFFFFF`), portas I/O e disco FAT12 em memória.
-  - `CPU8086`: registradores, flags, prefixos (`REP`/`REPE`/`REPNE`, overrides de segmento, `LOCK`), ModR/M 16-bit, aritmética (`MUL`/`IMUL`/`DIV`/`IDIV` com `INT 0`), strings, saltos, `CALL`/`RET`/`INT`/`IRET`, `serializeSnapshot()` / `deserializeSnapshot()`.
-  - `BiosHLE`: camada isolada de HLE para `INT 10h`, `INT 12h`, `INT 13h`, `INT 16h`, `INT 19h`, `INT 1Ah` e ponte `INT 21h`.
-- **Fase 3 (`src/session-do.ts`, `src/index.ts`, `public/index.html`, `wrangler.toml`)**:
-  - `DosTerminalDO`: Durable Object com SQLite (`new_sqlite_classes`) e WebSocket Hibernation API. Executa lotes limitados (`MAX_STEPS_PER_SLICE = 50_000`), agenda `alarm()` quando ativo e persiste snapshot completo para hibernar sem corromper `CS:IP` ou `SS:SP`.
-  - Endpoints: `GET /api/session/:id/ws`, `POST /api/session/:id/input`, `POST /api/session/:id/reset`, `GET /api/session/:id/status`.
+| Parâmetro | Unidade A: (RAM) | Unidade C: (Cloudflare R2) |
+|---|---|---|
+| Geometria CHS | `40` cil × `1` cab × `8` set/trilha | `80` cil × `2` cab × `18` set/trilha |
+| Total de Setores | `320` (`160 KB`) | `2.880` (`1.44 MB`) |
+| Tamanho do Bloco R2 | — | `8` setores = `4.096 bytes` (`360` blocos) |
+| FAT1 / FAT2 / Root Dir | `LBA 17` / `18` / `19..22` | `LBA 1..9` / `10..18` / `19..32` (`224` entradas) |
+| Área de Dados (Cluster 2) | `LBA 23..319` | `LBA 33..2879` |
 
-## Como Rodar Localmente
+### Layout de Chaves no R2 e Isolamento por Sessão
+- `drive-c/manifest.json`: metadados, geometria CHS e hashes SHA-256 dos blocos base.
+- `drive-c/images/c-base.img`: imagem FAT12 completa de 1.44 MB gerada a partir de `v1.25/bin`.
+- `drive-c/sectors/<0000..0359>.bin`: blocos base de 4 KB sob demanda (blocos zerados não são gravados e retornam zeros no fallback).
+- `drive-c/overlay/<sessionId>/sectors/<blockIndex>.bin` + `meta.json`: **escrita isolada por sessão** via overlay (cada sessão lê o overlay primeiro e faz fallback para `drive-c/sectors/`), evitando que `DEL`/`WRITE`/`COPY` de um usuário corrompa a imagem base compartilhada.
+
+### Mitigação de Corrupção FAT12 e Limites R2/DO
+- **Ordenação de `flush()`**: `R2DriveC.flush()` grava primeiro os blocos de dados (`idx >= 5`) e só depois os blocos de metadados FAT1/FAT2/Root Dir (`idx 0..4`), impedindo ponteiros órfãos na tabela FAT em caso de falha parcial.
+- **Concorrência otimista (`ETag`)**: blocos e `meta.json` usam `onlyIf: { etagMatches }` / `etagDoesNotMatch: "*"`. Conflitos lançam `ETagConflictError` e incrementam `etagConflicts` sem sobrescrever dados silenciosamente.
+- **Limites**: cache LRU padrão de `64` blocos (`256 KB`) dentro do `DosTerminalDO`; máximo de `50.000` instruções e `64` prefetches R2 por turno (`MAX_STEPS_PER_SLICE`) para respeitar os limites de CPU do Worker.
+
+## Como Rodar Localmente e em Produção
 
 ```bash
-# 1. Instalar dependências
+# 1. Instalar dependências e montar boot/kernel/COM
 npm install
-
-# 2. Montar os binários .asm e empacotar a imagem FAT12 em src/dos-image.ts
 npm run build:dos
 
-# 3. Rodar testes da CPU 8086, barramento, BIOS e boot completo do MS-DOS
-npm test
+# 2. Baixar e validar microsoft/MS-DOS v1.25/bin (dry-run)
+npm run seed:drive-c:dry
 
-# 4. Validar TypeScript estrito (V8 Worker)
+# 3. Popular o R2 local (para wrangler dev --local)
+npm run seed:drive-c:local
+
+# 4. Rodar testes (CPU 8086, boot MS-DOS e R2DriveC) e typecheck
+npm test
 npm run typecheck
 
-# 5. Iniciar servidor local do Cloudflare Worker + terminal web
-npm run dev
+# 5. Iniciar Worker + Durable Object + R2 local
+npx wrangler dev --local
 ```
 
-Abra `http://localhost:8787` e interaja com o prompt `A:\>` (`HELP`, `VER`, `DIR`, `TYPE README.TXT`, `HELLO`).
+### Deploy em Produção
+```bash
+# Criar bucket R2 na conta Cloudflare (uma única vez)
+npx wrangler r2 bucket create msdos-8086-drive-c
 
-## Diagnóstico de Falhas de Boot e Loops Infinitos
+# Enviar imagem base de v1.25/bin para o R2 remoto
+npm run seed:drive-c:remote
 
-O terminal exibe telemetria em tempo real (`CS:IP`, `SS:SP`, registradores, `FLAGS`, `CYCLES` e estado da VM) e também via `GET /api/session/:id/status`:
+# Publicar Worker + Durable Object + Assets
+npm run deploy
+```
 
-1. **`CS:IP` travado / `CYCLES` subindo sem saída**:
-   - Indica loop infinito no código guest sem chamada a `INT 16h AH=00h` (que coloca `waitingForInput: true`).
-   - Use **Ctrl+C** ou **Reset** (`POST /api/session/:id/reset`). Em produção, `MAX_STEPS_PER_SLICE = 50_000` impede que um loop infinito estoure o limite de CPU do Worker.
-2. **`ERR: Null IVT vector 0xXX`**:
-   - O código executou `INT XX` cujo vetor na IVT (`0000:(XX*4)`) era `0000:0000`. Verifique se `BiosHLE.reset()` foi executado antes do boot ou se o kernel sobrescreveu a IVT incorretamente.
-3. **`Disk read error! Halted.` / `CF=1` em `INT 13h`**:
-   - O setor CHS solicitado está fora da geometria (`40` cilindros, `1` cabeça, `8` setores/trilha) ou `bus.loadDisk()` não foi carregado.
-4. **`ERR: Invalid boot signature ... (expected 0xAA55)`**:
-   - O setor LBA 0 não termina com `0x55 0xAA` nos bytes `510..511`. Reexecute `npm run build:dos`.
-5. **`ERR: Invalid opcode 0xXX at CS:IP`**:
-   - A CPU saltou para área de dados ou memória zerada (`0x0000`). Inspecione `CS:IP` e `SS:SP` na barra de telemetria para identificar desbalanceamento de `PUSH`/`POP` ou `RET`.
+## Endpoints da API
+- `GET /api/session/:id/ws`: WebSocket bidirecional (mensagens `input`, `key`, `flush`, `reset`, `reset-drive`).
+- `POST /api/session/:id/input` | `POST /api/session/:id/reset`: fallback HTTP.
+- `POST /api/session/:id/flush`: força gravação dos blocos pendentes no R2.
+- `POST /api/session/:id/reset-drive`: apaga o overlay da sessão no R2 e restaura `C:` para a base `v1.25/bin`.
+- `GET /api/session/:id/status`: telemetria da CPU (`CS:IP`, `SS:SP`, `cycles`) e métricas do R2 (`cacheHits`, `cacheMisses`, `sectorsRead`, `sectorsWritten`, `dirtyBlocks`, `generation`, `r2LatencyMs`).
+
+## Diagnóstico de Falhas
+- **`CS:IP` travado / `CYCLES` subindo**: loop infinito no guest; use **Ctrl+C** ou **Reset**.
+- **`ERR: ETag conflict`**: duas instâncias gravaram no mesmo overlay simultaneamente; execute **Reset C:** ou **Flush R2**.
+- **`ERR: Null IVT vector 0xXX`** / **`Invalid opcode`**: salto inválido ou pilha desbalanceada (`SS:SP`).

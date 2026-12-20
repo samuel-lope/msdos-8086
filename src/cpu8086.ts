@@ -1086,6 +1086,10 @@ export class CPU8086 {
       this.updateSZP8(this.al);
       return;
     }
+    if (op === 0xd6) {
+      this.al = this.getFlag(FLAG_CF) ? 0xff : 0x00;
+      return;
+    }
     if (op === 0xd7) {
       this.al = bus.readSegByte(segOvr ?? this.ds, (this.bx + this.al) & 0xffff);
       return;

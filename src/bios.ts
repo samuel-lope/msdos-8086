@@ -29,6 +29,7 @@ export class BiosHLE {
   private cursorRow = 0;
   private cursorCol = 0;
   private videoMode = 0x03;
+  pendingDiskPrefetch: { lba: number; count: number } | null = null;
 
   reset(bus: Bus8086): void {
     this.keyboardQueue = [];
@@ -36,6 +37,7 @@ export class BiosHLE {
     this.cursorRow = 0;
     this.cursorCol = 0;
     this.videoMode = 0x03;
+    this.pendingDiskPrefetch = null;
 
     // Install IVT entries 0x00..0xFF pointing to F000:(vec * 4)
     for (let vec = 0; vec < 256; vec++) {
@@ -231,8 +233,13 @@ export class BiosHLE {
     const drive = cpu.dl;
     switch (cpu.ah) {
       case 0x00: // Reset disk
-        cpu.ah = 0;
-        cpu.setFlag(FLAG_CF, false);
+        if (drive === 0x80 && !bus.getDriveC()) {
+          cpu.ah = 0x01;
+          cpu.setFlag(FLAG_CF, true);
+        } else {
+          cpu.ah = 0;
+          cpu.setFlag(FLAG_CF, false);
+        }
         break;
       case 0x02: { // Read sectors
         const count = cpu.al;
@@ -240,6 +247,10 @@ export class BiosHLE {
         const sec = cpu.cl & 0x3f;
         const head = cpu.dh;
         const res = bus.readSectors(drive, cyl, head, sec, count, cpu.es, cpu.bx);
+        if (res.needsPrefetch) {
+          this.pendingDiskPrefetch = res.needsPrefetch;
+          return false; // Pause at INT 13h trap until R2 prefetch completes
+        }
         cpu.ah = res.status;
         cpu.al = res.sectorsTransferred;
         cpu.setFlag(FLAG_CF, !res.ok);
@@ -251,18 +262,22 @@ export class BiosHLE {
         const sec = cpu.cl & 0x3f;
         const head = cpu.dh;
         const res = bus.writeSectors(drive, cyl, head, sec, count, cpu.es, cpu.bx);
+        if (res.needsPrefetch) {
+          this.pendingDiskPrefetch = res.needsPrefetch;
+          return false; // Pause at INT 13h trap until R2 prefetch completes
+        }
         cpu.ah = res.status;
         cpu.al = res.sectorsTransferred;
         cpu.setFlag(FLAG_CF, !res.ok);
         break;
       }
       case 0x08: { // Get drive parameters
-        if (drive !== 0) {
+        if (drive !== 0 && !(drive === 0x80 && bus.getDriveC())) {
           cpu.ah = 0x07;
           cpu.setFlag(FLAG_CF, true);
           break;
         }
-        const geom = bus.getGeometry();
+        const geom = bus.getGeometry(drive);
         cpu.ah = 0;
         cpu.ch = (geom.cylinders - 1) & 0xff;
         cpu.cl = geom.sectorsPerTrack & 0x3f;

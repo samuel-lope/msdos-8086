@@ -16,6 +16,11 @@ enabled = true
 name = "DOS_TERMINAL"
 class_name = "DosTerminalDO"
 
+[[r2_buckets]]
+binding = "DOS_DRIVE_C"
+bucket_name = "msdos-8086-drive-c"
+preview_bucket_name = "msdos-8086-drive-c"
+
 [[migrations]]
 tag = "v1"
 new_sqlite_classes = ["DosTerminalDO"]

@@ -1,9 +1,46 @@
 ; =============================================================================
-; MS-DOS 8086 Kernel & Command Interpreter (Loaded at 0060:0000)
-; Implements INT 20h, INT 21h, FAT12 DIR/TYPE, and .COM loader at 1000:0100
+; MS-DOS 8086 Kernel & Shell (Loaded at 0060:0000, <= 8192 bytes)
+; Supports Drive A: (FAT12 160KB) and Drive C: (FAT12 1.44MB on R2)
+; Commands: A:, C:, DIR, TYPE, WRITE, COPY, DEL, HELP, VER, CLS, MEM, ECHO, REBOOT
+; Runs .COM (1000:0100) and MZ .EXE (1010:0000) binaries from v1.25/bin
 ; =============================================================================
 BITS 16
 ORG 0x0000
+
+; --- BSS Buffers in segment 0060h (above 8KB kernel code) ---
+shell_sp     EQU 0x2200
+cmd_start    EQU 0x2202
+arg_ptr      EQU 0x2204
+arg2_ptr     EQU 0x2206
+cur_cluster  EQU 0x2208
+prev_cluster EQU 0x220A
+first_clus   EQU 0x220C
+rem_bytes    EQU 0x220E
+file_size    EQU 0x2210
+cur_drive    EQU 0x2212 ; 0x00 = A:, 0x80 = C:
+op_drive     EQU 0x2213 ; Temporary drive for DIR A:/C:
+drv_spt      EQU 0x2214
+drv_heads    EQU 0x2216
+drv_fat_lba  EQU 0x2218
+drv_fat_cnt  EQU 0x221A
+drv_root_lba EQU 0x221C
+drv_root_cnt EQU 0x221E
+drv_root_ent EQU 0x2220
+drv_data_lba EQU 0x2222
+max_clus     EQU 0x2224
+has_drive_c  EQU 0x2226
+exe_cs       EQU 0x2228
+exe_ip       EQU 0x222A
+exe_ss       EQU 0x222C
+exe_sp       EQU 0x222E
+exe_hdr_sz   EQU 0x2230
+name83_buf   EQU 0x2240 ; 12 bytes
+name83_dst   EQU 0x2250 ; 12 bytes
+cmd_upper    EQU 0x2260 ; 16 bytes
+cmd_buf      EQU 0x2280 ; 80 bytes
+sec_buf      EQU 0x2300 ; 512 bytes
+fat_buf      EQU 0x2500 ; 4608 bytes (9 sectors)
+dir_buf      EQU 0x3700 ; 7168 bytes (14 sectors = 224 entries)
 
 kernel_entry:
     CLI
@@ -11,11 +48,11 @@ kernel_entry:
     MOV DS, AX
     MOV ES, AX
     MOV SS, AX
-    MOV SP, 0x7000
+    MOV SP, 0x9000
     MOV [shell_sp], SP
     STI
 
-    ; Install INT 20h and INT 21h vectors in IVT (0000:0080 and 0000:0084)
+    ; Install INT 20h (0000:0080) and INT 21h (0000:0084)
     XOR AX, AX
     MOV ES, AX
     MOV WORD [ES:0x0080], int20_handler
@@ -26,12 +63,33 @@ kernel_entry:
     MOV AX, 0x0060
     MOV ES, AX
 
-    ; Print startup banner
+    ; Probe Drive C: (DL=0x80)
+    MOV BYTE [has_drive_c], 0
+    MOV BYTE [cur_drive], 0x00
+    MOV AH, 0x08
+    MOV DL, 0x80
+    INT 0x13
+    JC .no_c
+    ; Read C: LBA 0 (C=0, H=0, S=1) to verify 0xAA55
+    MOV AX, 0x0201
+    MOV CX, 0x0001
+    MOV DX, 0x0080
+    MOV BX, sec_buf
+    INT 0x13
+    JC .no_c
+    CMP WORD [sec_buf + 510], 0xAA55
+    JNE .no_c
+    MOV BYTE [has_drive_c], 1
+    MOV BYTE [cur_drive], 0x80
+
+.no_c:
+    MOV AL, [cur_drive]
+    CALL select_drive_geom
+
     MOV DX, msg_banner
     MOV AH, 0x09
     INT 0x21
 
-    ; Try running AUTOEXEC.BAT if present, or go straight to prompt
 shell_prompt:
     CLI
     MOV AX, 0x0060
@@ -41,6 +99,14 @@ shell_prompt:
     MOV SP, [shell_sp]
     STI
 
+    MOV AL, [cur_drive]
+    CALL select_drive_geom
+
+    MOV BYTE [msg_prompt + 2], 'A'
+    CMP BYTE [cur_drive], 0x80
+    JNE .p_go
+    MOV BYTE [msg_prompt + 2], 'C'
+.p_go:
     MOV DX, msg_prompt
     MOV AH, 0x09
     INT 0x21
@@ -50,15 +116,11 @@ shell_prompt:
     JMP shell_prompt
 
 ; =============================================================================
-; INT 20h Handler - Program Terminate
+; INT 20h & INT 21h Handlers
 ; =============================================================================
 int20_handler:
     JMP shell_prompt
 
-; =============================================================================
-; INT 21h Handler - DOS System Calls
-; Supports AH = 00h, 01h, 02h, 09h, 30h, 4Ch
-; =============================================================================
 int21_handler:
     CMP AH, 0x00
     JE .term
@@ -68,10 +130,38 @@ int21_handler:
     JE .read_echo
     CMP AH, 0x02
     JE .write_char
+    CMP AH, 0x06
+    JE .direct_io
+    CMP AH, 0x07
+    JE .read_raw
+    CMP AH, 0x08
+    JE .read_raw
     CMP AH, 0x09
     JE .write_str
+    CMP AH, 0x0B
+    JNE .n0b
+    JMP .stdin_status
+.n0b:
+    CMP AH, 0x0E
+    JNE .n0e
+    JMP .set_drv
+.n0e:
+    CMP AH, 0x19
+    JNE .n19
+    JMP .get_drv
+.n19:
+    CMP AH, 0x25
+    JNE .n25
+    JMP .set_vec
+.n25:
     CMP AH, 0x30
-    JE .get_ver
+    JNE .n30
+    JMP .get_ver
+.n30:
+    CMP AH, 0x35
+    JNE .n35
+    JMP .get_vec
+.n35:
     IRET
 
 .term:
@@ -85,6 +175,30 @@ int21_handler:
     MOV BX, 0x0007
     INT 0x10
     POP AX
+    IRET
+
+.read_raw:
+    XOR AH, AH
+    INT 0x16
+    IRET
+
+.direct_io:
+    CMP DL, 0xFF
+    JE .dir_in
+    MOV AL, DL
+    MOV AH, 0x0E
+    MOV BX, 0x0007
+    INT 0x10
+    IRET
+.dir_in:
+    MOV AH, 0x01
+    INT 0x16
+    JZ .dir_empty
+    XOR AH, AH
+    INT 0x16
+    IRET
+.dir_empty:
+    XOR AL, AL
     IRET
 
 .write_char:
@@ -117,37 +231,93 @@ int21_handler:
     POP AX
     IRET
 
+.stdin_status:
+    MOV AH, 0x01
+    INT 0x16
+    MOV AL, 0x00
+    JZ .ss_done
+    MOV AL, 0xFF
+.ss_done:
+    IRET
+
+.set_drv:
+    CMP DL, 2
+    JNE .sd_a
+    CMP BYTE [CS:has_drive_c], 1
+    JNE .sd_done
+    MOV BYTE [CS:cur_drive], 0x80
+    JMP SHORT .sd_done
+.sd_a:
+    MOV BYTE [CS:cur_drive], 0x00
+.sd_done:
+    MOV AL, 3
+    IRET
+
+.get_drv:
+    MOV AL, 0
+    CMP BYTE [CS:cur_drive], 0x80
+    JNE .gd_done
+    MOV AL, 2
+.gd_done:
+    IRET
+
+.set_vec:
+    PUSH ES
+    PUSH BX
+    XOR BX, BX
+    MOV ES, BX
+    MOV BL, AL
+    SHL BX, 1
+    SHL BX, 1
+    MOV [ES:BX], DX
+    MOV [ES:BX + 2], DS
+    POP BX
+    POP ES
+    IRET
+
+.get_vec:
+    PUSH AX
+    XOR BX, BX
+    MOV ES, BX
+    MOV BL, AL
+    SHL BX, 1
+    SHL BX, 1
+    MOV AX, [ES:BX + 2]
+    MOV BX, [ES:BX]
+    MOV ES, AX
+    POP AX
+    IRET
+
 .get_ver:
-    MOV AL, 1           ; Major version 1
-    MOV AH, 25          ; Minor version 25 (MS-DOS 1.25)
+    MOV AL, 1
+    MOV AH, 25
     XOR BX, BX
     XOR CX, CX
     IRET
 
 ; =============================================================================
-; Line Input (with Backspace, Enter, Ctrl+C)
+; Line Input
 ; =============================================================================
 read_line:
     MOV DI, cmd_buf
-    XOR CX, CX          ; Length = 0
+    XOR CX, CX
 .rl_loop:
     XOR AH, AH
-    INT 0x16            ; Blocking read: AL = ASCII
-    CMP AL, 0x03        ; Ctrl+C
+    INT 0x16
+    CMP AL, 0x03
     JE .ctrl_c
-    CMP AL, 0x0D        ; Enter
+    CMP AL, 0x0D
     JE .enter
-    CMP AL, 0x0A        ; LF treated as Enter
+    CMP AL, 0x0A
     JE .enter
-    CMP AL, 0x08        ; Backspace
+    CMP AL, 0x08
     JE .backspace
-    CMP AL, 0x7F        ; DEL treated as Backspace
+    CMP AL, 0x7F
     JE .backspace
-    CMP AL, 0x20        ; Ignore other control chars
+    CMP AL, 0x20
     JB .rl_loop
-    CMP CX, 78          ; Max line length
+    CMP CX, 78
     JAE .rl_loop
-
     STOSB
     INC CX
     MOV AH, 0x0E
@@ -196,13 +366,12 @@ trim_and_dispatch:
     JE .skip_sp
     OR AL, AL
     JNZ .have_cmd
-    RET                 ; Empty line
+    RET
 
 .have_cmd:
-    DEC SI              ; SI points to first non-space char
+    DEC SI
     MOV [cmd_start], SI
 
-    ; Uppercase first token into cmd_upper (up to space or NUL)
     MOV DI, cmd_upper
     XOR CX, CX
 .tok_loop:
@@ -219,7 +388,6 @@ trim_and_dispatch:
     JMP SHORT .tok_loop
 
 .tok_arg:
-    ; Skip spaces to find argument pointer
 .arg_sp:
     LODSB
     CMP AL, ' '
@@ -234,67 +402,99 @@ trim_and_dispatch:
 
 .tok_done:
     XOR AL, AL
-    STOSB               ; NUL-terminate cmd_upper
+    STOSB
 
-    ; Match built-ins
+    ; Check drive switch A: or C:
+    MOV SI, cmd_upper
+    CMP WORD [SI], 0x3A41 ; "A:"
+    JNE .chk_c
+    CMP BYTE [SI + 2], 0
+    JNE .chk_c
+    MOV BYTE [cur_drive], 0x00
+    RET
+.chk_c:
+    CMP WORD [SI], 0x3A43 ; "C:"
+    JNE .chk_cmds
+    CMP BYTE [SI + 2], 0
+    JNE .chk_cmds
+    CMP BYTE [has_drive_c], 1
+    JNE .no_c_drv
+    MOV BYTE [cur_drive], 0x80
+    RET
+.no_c_drv:
+    MOV DX, msg_no_c
+    MOV AH, 0x09
+    INT 0x21
+    RET
+
+.chk_cmds:
     MOV SI, cmd_upper
     MOV DI, str_help
     CALL str_eq
-    JNC .not_help
+    JNC .n1
     JMP cmd_help
-.not_help:
-
+.n1:
     MOV SI, cmd_upper
     MOV DI, str_ver
     CALL str_eq
-    JNC .not_ver
+    JNC .n2
     JMP cmd_ver
-.not_ver:
-
+.n2:
     MOV SI, cmd_upper
     MOV DI, str_cls
     CALL str_eq
-    JNC .not_cls
+    JNC .n3
     JMP cmd_cls
-.not_cls:
-
+.n3:
     MOV SI, cmd_upper
     MOV DI, str_mem
     CALL str_eq
-    JNC .not_mem
+    JNC .n4
     JMP cmd_mem
-.not_mem:
-
+.n4:
     MOV SI, cmd_upper
     MOV DI, str_echo
     CALL str_eq
-    JNC .not_echo
+    JNC .n5
     JMP cmd_echo
-.not_echo:
-
+.n5:
     MOV SI, cmd_upper
     MOV DI, str_dir
     CALL str_eq
-    JNC .not_dir
+    JNC .n6
     JMP cmd_dir
-.not_dir:
-
+.n6:
     MOV SI, cmd_upper
     MOV DI, str_type
     CALL str_eq
-    JNC .not_type
+    JNC .n7
     JMP cmd_type
-.not_type:
-
+.n7:
+    MOV SI, cmd_upper
+    MOV DI, str_write
+    CALL str_eq
+    JNC .n8
+    JMP cmd_write
+.n8:
+    MOV SI, cmd_upper
+    MOV DI, str_copy
+    CALL str_eq
+    JNC .n9
+    JMP cmd_copy
+.n9:
+    MOV SI, cmd_upper
+    MOV DI, str_del
+    CALL str_eq
+    JNC .n10
+    JMP cmd_del
+.n10:
     MOV SI, cmd_upper
     MOV DI, str_reboot
     CALL str_eq
-    JNC .not_reboot
+    JNC .n11
     JMP cmd_reboot
-.not_reboot:
-
-    ; Otherwise try running <CMD>.COM from FAT12 disk
-    JMP try_run_com
+.n11:
+    JMP try_run_ext
 
 ; =============================================================================
 ; Built-in Commands
@@ -307,7 +507,7 @@ cmd_help:
 
 cmd_ver:
     MOV AH, 0x30
-    INT 0x21            ; AL=major, AH=minor
+    INT 0x21
     PUSH AX
     MOV DX, msg_ver_pfx
     MOV AH, 0x09
@@ -335,7 +535,7 @@ cmd_mem:
     MOV DX, msg_mem_1
     MOV AH, 0x09
     INT 0x21
-    INT 0x12            ; Returns KB in AX (640)
+    INT 0x12
     CALL print_dec
     MOV DX, msg_mem_2
     MOV AH, 0x09
@@ -361,35 +561,62 @@ cmd_reboot:
     RET
 
 ; =============================================================================
-; DIR Command - Reads FAT12 Root Directory (LBA 19..22)
+; DIR [A:|C:]
 ; =============================================================================
 cmd_dir:
-    CALL load_root_dir
-    JC .dir_err
+    MOV AL, [cur_drive]
+    MOV [op_drive], AL
+    MOV SI, [arg_ptr]
+    MOV AL, [SI]
+    OR AL, AL
+    JZ .dir_go
+    CALL to_upper
+    CMP BYTE [SI + 1], ':'
+    JNE .dir_go
+    CMP AL, 'A'
+    JNE .chk_dc
+    MOV BYTE [op_drive], 0x00
+    JMP SHORT .dir_go
+.chk_dc:
+    CMP AL, 'C'
+    JNE .dir_go
+    CMP BYTE [has_drive_c], 1
+    JNE .dir_go
+    MOV BYTE [op_drive], 0x80
 
+.dir_go:
+    MOV AL, [op_drive]
+    CALL select_drive_geom
+    CALL load_root_dir
+    JNC .dir_ok
+    JMP .dir_err
+.dir_ok:
+    MOV BYTE [msg_dir_ltr], 'A'
+    CMP BYTE [op_drive], 0x80
+    JNE .hdr
+    MOV BYTE [msg_dir_ltr], 'C'
+.hdr:
     MOV DX, msg_dir_hdr
     MOV AH, 0x09
     INT 0x21
 
     MOV SI, dir_buf
-    MOV CX, 64          ; 64 root entries
-    XOR BX, BX          ; File counter
+    MOV CX, [drv_root_ent]
+    XOR BX, BX
 
 .dir_loop:
     MOV AL, [SI]
     OR AL, AL
-    JZ .dir_done        ; 0x00 = end of directory
+    JZ .dir_done
     CMP AL, 0xE5
-    JE .dir_next        ; 0xE5 = deleted
+    JE .dir_next
     MOV AL, [SI + 11]
-    TEST AL, 0x08       ; Volume label
+    TEST AL, 0x08
     JNZ .dir_next
 
     PUSH CX
     PUSH BX
     PUSH SI
-
-    ; Print 8-char name
     MOV CX, 8
 .n_loop:
     LODSB
@@ -397,12 +624,9 @@ cmd_dir:
     MOV AH, 0x02
     INT 0x21
     LOOP .n_loop
-
     MOV DL, ' '
     MOV AH, 0x02
     INT 0x21
-
-    ; Print 3-char extension
     MOV CX, 3
 .e_loop:
     LODSB
@@ -410,7 +634,6 @@ cmd_dir:
     MOV AH, 0x02
     INT 0x21
     LOOP .e_loop
-
     MOV DL, ' '
     MOV AH, 0x02
     INT 0x21
@@ -420,12 +643,11 @@ cmd_dir:
 
     POP SI
     PUSH SI
-    MOV AX, [SI + 28]   ; File size low word
+    MOV AX, [SI + 28]
     CALL print_dec
     MOV DX, msg_bytes
     MOV AH, 0x09
     INT 0x21
-
     POP SI
     POP BX
     POP CX
@@ -441,16 +663,20 @@ cmd_dir:
     MOV DX, msg_dir_ftr
     MOV AH, 0x09
     INT 0x21
+    MOV AL, [cur_drive]
+    CALL select_drive_geom
     RET
 
 .dir_err:
+    MOV AL, [cur_drive]
+    CALL select_drive_geom
     MOV DX, msg_disk_err
     MOV AH, 0x09
     INT 0x21
     RET
 
 ; =============================================================================
-; TYPE <FILE> Command
+; TYPE <FILE>
 ; =============================================================================
 cmd_type:
     MOV SI, [arg_ptr]
@@ -468,13 +694,11 @@ cmd_type:
     CALL find_dir_entry
     JC .not_found
 
-    ; DI points to 32-byte dir entry
-    MOV AX, [DI + 26]   ; First cluster
+    MOV AX, [DI + 26]
     MOV [cur_cluster], AX
-    MOV AX, [DI + 28]   ; File size (bytes)
+    MOV AX, [DI + 28]
     MOV [rem_bytes], AX
-
-    CALL load_fat1
+    CALL load_fat
     JC .type_disk_err
 
 .type_clus:
@@ -484,15 +708,14 @@ cmd_type:
     CMP AX, 0x0FF8
     JAE .type_done
 
-    ; LBA = cluster + 21
-    ADD AX, 21
+    ADD AX, [drv_data_lba]
+    SUB AX, 2
     MOV BX, sec_buf
     MOV CX, 0x0060
     MOV ES, CX
     CALL read_lba_sector
     JC .type_disk_err
 
-    ; Print min(512, rem_bytes)
     MOV CX, [rem_bytes]
     OR CX, CX
     JZ .type_done
@@ -504,7 +727,7 @@ cmd_type:
     MOV SI, sec_buf
 .out_loop:
     LODSB
-    CMP AL, 0x1A        ; EOF marker ^Z
+    CMP AL, 0x1A
     JE .type_done
     MOV DL, AL
     MOV AH, 0x02
@@ -533,51 +756,431 @@ cmd_type:
     RET
 
 ; =============================================================================
-; External .COM Runner (loads to 1000:0100 with PSP at 1000:0000)
+; WRITE <FILE> <TEXT>
 ; =============================================================================
-try_run_com:
+cmd_write:
+    MOV SI, [arg_ptr]
+    CMP BYTE [SI], 0
+    JNZ .w_arg1
+    MOV DX, msg_syntax
+    MOV AH, 0x09
+    INT 0x21
+    RET
+
+.w_arg1:
+    CALL format_83_name
+    ; Find second argument after first space
+    MOV SI, [arg_ptr]
+.w_skip1:
+    LODSB
+    OR AL, AL
+    JZ .w_empty_txt
+    CMP AL, ' '
+    JNE .w_skip1
+.w_skipsp:
+    LODSB
+    CMP AL, ' '
+    JE .w_skipsp
+    DEC SI
+    JMP SHORT .w_have_txt
+.w_empty_txt:
+    DEC SI
+.w_have_txt:
+    MOV [arg2_ptr], SI
+
+    CALL load_root_dir
+    JNC .w_dir_ok
+    JMP .w_err
+.w_dir_ok:
+    CALL load_fat
+    JNC .w_fat_ok
+    JMP .w_err
+.w_fat_ok:
+    ; If file exists, free old cluster chain
+    CALL find_dir_entry
+    JC .w_new_entry
+    MOV AX, [DI + 26]
+    CALL free_cluster_chain
+    JMP SHORT .w_alloc
+
+.w_new_entry:
+    CALL find_free_dir_entry
+    JNC .w_alloc
+    MOV DX, msg_disk_err
+    MOV AH, 0x09
+    INT 0x21
+    RET
+
+.w_alloc:
+    ; DI = target dir entry
+    PUSH DI
+    CALL alloc_free_cluster
+    POP DI
+    JNC .w_clus_ok
+    JMP .w_err
+.w_clus_ok:
+    MOV [cur_cluster], AX
+    ; Mark EOC in FAT
+    MOV BX, 0x0FFF
+    CALL set_fat12_entry
+
+    ; Zero sec_buf and copy text + CRLF
+    PUSH DI
+    MOV AX, 0x0060
+    MOV ES, AX
+    MOV DI, sec_buf
+    XOR AL, AL
+    MOV CX, 512
+    REP STOSB
+
+    MOV SI, [arg2_ptr]
+    MOV DI, sec_buf
+    XOR CX, CX
+.w_cp:
+    LODSB
+    OR AL, AL
+    JZ .w_cp_done
+    CMP CX, 509
+    JAE .w_cp_done
+    STOSB
+    INC CX
+    JMP SHORT .w_cp
+.w_cp_done:
+    MOV AL, 13
+    STOSB
+    MOV AL, 10
+    STOSB
+    ADD CX, 2
+    MOV [file_size], CX
+    POP DI
+
+    ; Write data sector first (FAT12 safety order)
+    MOV AX, [cur_cluster]
+    ADD AX, [drv_data_lba]
+    SUB AX, 2
+    MOV BX, sec_buf
+    CALL write_lba_sector
+    JC .w_err
+
+    ; Populate 32-byte dir entry at DI
+    PUSH DI
+    MOV CX, 32
+    XOR AL, AL
+    REP STOSB
+    POP DI
+
+    PUSH DI
+    MOV SI, name83_buf
+    MOV CX, 11
+    REP MOVSB
+    POP DI
+
+    MOV BYTE [DI + 11], 0x20
+    MOV AX, [cur_cluster]
+    MOV [DI + 26], AX
+    MOV AX, [file_size]
+    MOV [DI + 28], AX
+
+    CALL save_fat
+    JC .w_err
+    CALL save_root_dir
+    JC .w_err
+
+    MOV DX, msg_copied
+    MOV AH, 0x09
+    INT 0x21
+    RET
+
+.w_err:
+    MOV DX, msg_disk_err
+    MOV AH, 0x09
+    INT 0x21
+    RET
+
+; =============================================================================
+; COPY <SRC> <DST>
+; =============================================================================
+cmd_copy:
+    MOV SI, [arg_ptr]
+    CMP BYTE [SI], 0
+    JNE .c_arg1
+.c_syn:
+    MOV DX, msg_syntax
+    MOV AH, 0x09
+    INT 0x21
+    RET
+.c_arg1:
+    ; Find second token
+    MOV SI, [arg_ptr]
+.c_s1:
+    LODSB
+    OR AL, AL
+    JZ .c_syn
+    CMP AL, ' '
+    JNE .c_s1
+.c_s2:
+    LODSB
+    CMP AL, ' '
+    JE .c_s2
+    OR AL, AL
+    JZ .c_syn
+    DEC SI
+    MOV [arg2_ptr], SI
+
+    ; Format dst into name83_dst, src into name83_buf
+    CALL format_83_name
+    MOV AX, 0x0060
+    MOV ES, AX
+    MOV SI, name83_buf
+    MOV DI, name83_dst
+    MOV CX, 11
+    REP MOVSB
+
+    MOV SI, [arg_ptr]
+    CALL format_83_name
+
+    CALL load_root_dir
+    JNC .c_r1
+    JMP .c_err
+.c_r1:
+    CALL load_fat
+    JNC .c_f1
+    JMP .c_err
+.c_f1:
+    CALL find_dir_entry
+    JNC .c_found
+    MOV DX, msg_not_found
+    MOV AH, 0x09
+    INT 0x21
+    RET
+
+.c_found:
+    MOV AX, [DI + 26]
+    MOV [cur_cluster], AX
+    MOV AX, [DI + 28]
+    MOV [file_size], AX
+
+    ; Swap name83_dst -> name83_buf to check/create destination
+    MOV SI, name83_dst
+    MOV DI, name83_buf
+    MOV CX, 11
+    REP MOVSB
+
+    CALL find_dir_entry
+    JC .c_new_dst
+    MOV AX, [DI + 26]
+    CALL free_cluster_chain
+    JMP SHORT .c_copy_loop_prep
+
+.c_new_dst:
+    CALL find_free_dir_entry
+    JNC .c_copy_loop_prep
+    JMP .c_err
+
+.c_copy_loop_prep:
+    ; DI = dst dir entry
+    PUSH DI
+    MOV WORD [first_clus], 0
+    MOV WORD [prev_cluster], 0
+
+.c_loop:
+    MOV AX, [cur_cluster]
+    CMP AX, 2
+    JB .c_done_chain
+    CMP AX, 0x0FF8
+    JAE .c_done_chain
+
+    ; Read source sector
+    ADD AX, [drv_data_lba]
+    SUB AX, 2
+    MOV BX, sec_buf
+    MOV CX, 0x0060
+    MOV ES, CX
+    CALL read_lba_sector
+    JC .c_pop_err
+
+    ; Allocate destination cluster
+    CALL alloc_free_cluster
+    JC .c_pop_err
+    PUSH AX
+    MOV BX, 0x0FFF
+    CALL set_fat12_entry
+    POP AX
+
+    CMP WORD [first_clus], 0
+    JNE .c_link_prev
+    MOV [first_clus], AX
+    JMP SHORT .c_write_sec
+.c_link_prev:
+    PUSH AX
+    MOV BX, AX
+    MOV AX, [prev_cluster]
+    CALL set_fat12_entry
+    POP AX
+
+.c_write_sec:
+    MOV [prev_cluster], AX
+    ADD AX, [drv_data_lba]
+    SUB AX, 2
+    MOV BX, sec_buf
+    CALL write_lba_sector
+    JC .c_pop_err
+
+    MOV AX, [cur_cluster]
+    CALL next_fat12_cluster
+    MOV [cur_cluster], AX
+    JMP SHORT .c_loop
+
+.c_done_chain:
+    POP DI
+    PUSH DI
+    MOV CX, 32
+    XOR AL, AL
+    REP STOSB
+    POP DI
+
+    PUSH DI
+    MOV SI, name83_buf
+    MOV CX, 11
+    REP MOVSB
+    POP DI
+
+    MOV BYTE [DI + 11], 0x20
+    MOV AX, [first_clus]
+    MOV [DI + 26], AX
+    MOV AX, [file_size]
+    MOV [DI + 28], AX
+
+    CALL save_fat
+    JC .c_err
+    CALL save_root_dir
+    JC .c_err
+
+    MOV DX, msg_copied
+    MOV AH, 0x09
+    INT 0x21
+    RET
+
+.c_pop_err:
+    POP DI
+.c_err:
+    MOV DX, msg_disk_err
+    MOV AH, 0x09
+    INT 0x21
+    RET
+
+; =============================================================================
+; DEL <FILE>
+; =============================================================================
+cmd_del:
+    MOV SI, [arg_ptr]
+    CMP BYTE [SI], 0
+    JNZ .d_arg
+    MOV DX, msg_syntax
+    MOV AH, 0x09
+    INT 0x21
+    RET
+.d_arg:
+    CALL format_83_name
+    CALL load_root_dir
+    JC .d_err
+    CALL load_fat
+    JC .d_err
+    CALL find_dir_entry
+    JNC .d_found
+    MOV DX, msg_not_found
+    MOV AH, 0x09
+    INT 0x21
+    RET
+
+.d_found:
+    MOV BYTE [DI], 0xE5
+    MOV AX, [DI + 26]
+    CALL free_cluster_chain
+    CALL save_fat
+    JC .d_err
+    CALL save_root_dir
+    JC .d_err
+    MOV DX, msg_deleted
+    MOV AH, 0x09
+    INT 0x21
+    RET
+
+.d_err:
+    MOV DX, msg_disk_err
+    MOV AH, 0x09
+    INT 0x21
+    RET
+
+; =============================================================================
+; External .COM (1000:0100) and MZ .EXE (1010:0000) Runner
+; =============================================================================
+try_run_ext:
+    CALL .try_current_drive
+    JNC .ran_ok
+    ; Fallback to C: if currently on A: and C: exists
+    CMP BYTE [cur_drive], 0x00
+    JNE .bad_cmd
+    CMP BYTE [has_drive_c], 1
+    JNE .bad_cmd
+    MOV AL, 0x80
+    CALL select_drive_geom
+    CALL .try_current_drive
+    JNC .ran_ok
+.bad_cmd:
+    MOV AL, [cur_drive]
+    CALL select_drive_geom
+    MOV AX, 0x0060
+    MOV ES, AX
+    MOV DX, msg_bad_cmd
+    MOV AH, 0x09
+    INT 0x21
+.ran_ok:
+    RET
+
+.try_current_drive:
+    CALL load_root_dir
+    JC .miss
+    CALL load_fat
+    JC .miss
+
+    ; 1. Try <CMD>.COM
     MOV SI, cmd_upper
     CALL format_83_com
-    CALL load_root_dir
-    JC .bad_cmd
     CALL find_dir_entry
-    JC .bad_cmd
+    JC .try_exe
 
-    MOV AX, [DI + 26]   ; First cluster
+    MOV AX, [DI + 26]
     MOV [cur_cluster], AX
-    CALL load_fat1
-    JC .bad_cmd
-
-    ; Setup PSP at 1000:0000 (INT 20h = CD 20)
+    ; Setup PSP at 1000:0000
     MOV AX, 0x1000
     MOV ES, AX
     MOV WORD [ES:0x0000], 0x20CD
-    MOV BX, 0x0100      ; Load offset 1000:0100
+    CALL write_psp_tail
+    MOV BX, 0x0100
 
-.load_loop:
+.load_com:
     MOV AX, [cur_cluster]
     CMP AX, 2
     JB .exec_com
     CMP AX, 0x0FF8
     JAE .exec_com
-
-    ADD AX, 21
+    ADD AX, [drv_data_lba]
+    SUB AX, 2
     MOV CX, 0x1000
     MOV ES, CX
     CALL read_lba_sector
-    JC .bad_cmd
-
+    JC .miss
     ADD BX, 512
     MOV AX, [cur_cluster]
     CALL next_fat12_cluster
     MOV [cur_cluster], AX
-    JMP SHORT .load_loop
+    JMP SHORT .load_com
 
 .exec_com:
     MOV AX, 0x0060
     MOV ES, AX
     MOV [shell_sp], SP
-
     CLI
     MOV AX, 0x1000
     MOV DS, AX
@@ -585,28 +1188,219 @@ try_run_com:
     MOV SS, AX
     MOV SP, 0xFFFE
     XOR AX, AX
-    PUSH AX             ; Return address 0x0000 -> INT 20h in PSP
+    PUSH AX
     STI
     JMP 0x1000:0x0100
 
-.bad_cmd:
-    MOV AX, 0x0060
+.try_exe:
+    MOV SI, cmd_upper
+    CALL format_83_exe
+    CALL find_dir_entry
+    JNC .found_exe
+.miss:
+    STC
+    RET
+
+.found_exe:
+    MOV AX, [DI + 26]
+    MOV [cur_cluster], AX
+    ; Load entire .EXE into 2000:0000 temp buffer first
+    XOR BX, BX
+.load_exe_raw:
+    MOV AX, [cur_cluster]
+    CMP AX, 2
+    JB .parse_mz
+    CMP AX, 0x0FF8
+    JAE .parse_mz
+    ADD AX, [drv_data_lba]
+    SUB AX, 2
+    MOV CX, 0x2000
+    MOV ES, CX
+    CALL read_lba_sector
+    JC .miss
+    ADD BX, 512
+    MOV AX, [cur_cluster]
+    CALL next_fat12_cluster
+    MOV [cur_cluster], AX
+    JMP SHORT .load_exe_raw
+
+.parse_mz:
+    MOV AX, 0x2000
+    MOV DS, AX
+    CMP WORD [0x0000], 0x5A4D ; 'MZ'
+    JE .mz_ok
+    JMP .mz_fail
+.mz_ok:
+    MOV AX, [0x0008] ; Header paragraphs
+    MOV [CS:exe_hdr_sz], AX
+    MOV AX, [0x000E] ; Init SS
+    ADD AX, 0x1010
+    MOV [CS:exe_ss], AX
+    MOV AX, [0x0010] ; Init SP
+    MOV [CS:exe_sp], AX
+    MOV AX, [0x0014] ; Init IP
+    MOV [CS:exe_ip], AX
+    MOV AX, [0x0016] ; Init CS
+    ADD AX, 0x1010
+    MOV [CS:exe_cs], AX
+
+    ; Copy image payload from (2000 + hdr_paras):0000 to 1010:0000 (up to 32KB)
+    MOV AX, 0x2000
+    ADD AX, [CS:exe_hdr_sz]
+    MOV DS, AX
+    MOV AX, 0x1010
     MOV ES, AX
-    MOV DX, msg_bad_cmd
-    MOV AH, 0x09
-    INT 0x21
+    XOR SI, SI
+    XOR DI, DI
+    MOV CX, 0x4000
+    CLD
+    REP MOVSW
+
+    ; Apply MZ relocations
+    MOV AX, 0x2000
+    MOV DS, AX
+    MOV CX, [0x0006] ; Reloc count
+    MOV SI, [0x0018] ; Reloc table offset
+    JCXZ .reloc_done
+.reloc_loop:
+    MOV DI, [SI]
+    MOV AX, [SI + 2]
+    ADD AX, 0x1010
+    MOV ES, AX
+    ADD WORD [ES:DI], 0x1010
+    ADD SI, 4
+    LOOP .reloc_loop
+
+.reloc_done:
+    MOV AX, 0x1000
+    MOV ES, AX
+    MOV WORD [ES:0x0000], 0x20CD
+    CALL write_psp_tail
+
+    MOV AX, 0x0060
+    MOV DS, AX
+    MOV [shell_sp], SP
+    CLI
+    MOV AX, 0x1000
+    MOV DS, AX
+    MOV ES, AX
+    MOV SS, [CS:exe_ss]
+    MOV SP, [CS:exe_sp]
+    PUSH WORD [CS:exe_cs]
+    PUSH WORD [CS:exe_ip]
+    STI
+    RETF
+
+.mz_fail:
+    MOV AX, 0x0060
+    MOV DS, AX
+    STC
+    RET
+
+write_psp_tail:
+    PUSH DS
+    PUSH SI
+    PUSH DI
+    MOV AX, 0x0060
+    MOV DS, AX
+    MOV SI, [arg_ptr]
+    MOV DI, 0x0081
+    XOR CX, CX
+    CMP BYTE [SI], 0
+    JE .tail_done
+    MOV BYTE [ES:DI], ' '
+    INC DI
+    INC CX
+.tl_loop:
+    LODSB
+    OR AL, AL
+    JZ .tail_done
+    CMP CX, 125
+    JAE .tail_done
+    STOSB
+    INC CX
+    JMP SHORT .tl_loop
+.tail_done:
+    MOV BYTE [ES:DI], 0x0D
+    MOV BYTE [ES:0x0080], CL
+    POP DI
+    POP SI
+    POP DS
     RET
 
 ; =============================================================================
-; FAT12 & Disk Helpers
+; Drive Geometry & FAT12 Helpers
 ; =============================================================================
+; Input: AL = 0x00 (A:) or 0x80 (C:)
+select_drive_geom:
+    MOV [op_drive], AL
+    CMP AL, 0x80
+    JE .geom_c
+    MOV WORD [drv_spt], 8
+    MOV WORD [drv_heads], 1
+    MOV WORD [drv_fat_lba], 17
+    MOV WORD [drv_fat_cnt], 1
+    MOV WORD [drv_root_lba], 19
+    MOV WORD [drv_root_cnt], 4
+    MOV WORD [drv_root_ent], 64
+    MOV WORD [drv_data_lba], 23
+    MOV WORD [max_clus], 298
+    RET
+.geom_c:
+    MOV WORD [drv_spt], 18
+    MOV WORD [drv_heads], 2
+    MOV WORD [drv_fat_lba], 1
+    MOV WORD [drv_fat_cnt], 9
+    MOV WORD [drv_root_lba], 19
+    MOV WORD [drv_root_cnt], 14
+    MOV WORD [drv_root_ent], 224
+    MOV WORD [drv_data_lba], 33
+    MOV WORD [max_clus], 2848
+    RET
+
 load_root_dir:
     MOV AX, 0x0060
     MOV ES, AX
-    MOV AX, 19          ; LBA 19..22
+    MOV AX, [drv_root_lba]
     MOV BX, dir_buf
-    MOV CX, 4
-.lrd_loop:
+    MOV CX, [drv_root_cnt]
+    JMP SHORT read_multi_lba
+
+save_root_dir:
+    MOV AX, 0x0060
+    MOV ES, AX
+    MOV AX, [drv_root_lba]
+    MOV BX, dir_buf
+    MOV CX, [drv_root_cnt]
+    JMP SHORT write_multi_lba
+
+load_fat:
+    MOV AX, 0x0060
+    MOV ES, AX
+    MOV AX, [drv_fat_lba]
+    MOV BX, fat_buf
+    MOV CX, [drv_fat_cnt]
+    JMP SHORT read_multi_lba
+
+save_fat:
+    MOV AX, 0x0060
+    MOV ES, AX
+    MOV AX, [drv_fat_lba]
+    MOV BX, fat_buf
+    MOV CX, [drv_fat_cnt]
+    CALL write_multi_lba
+    JC .sf_err
+    ; Write FAT2 mirror immediately after FAT1
+    MOV AX, [drv_fat_lba]
+    ADD AX, [drv_fat_cnt]
+    MOV BX, fat_buf
+    MOV CX, [drv_fat_cnt]
+    JMP SHORT write_multi_lba
+.sf_err:
+    STC
+    RET
+
+read_multi_lba:
     PUSH AX
     PUSH BX
     PUSH CX
@@ -614,35 +1408,57 @@ load_root_dir:
     POP CX
     POP BX
     POP AX
-    JC .lrd_err
+    JC .rm_err
     INC AX
     ADD BX, 512
-    LOOP .lrd_loop
+    LOOP read_multi_lba
     CLC
     RET
-.lrd_err:
+.rm_err:
     STC
     RET
 
-load_fat1:
-    MOV AX, 0x0060
-    MOV ES, AX
-    MOV AX, 17          ; LBA 17
-    MOV BX, fat_buf
-    CALL read_lba_sector
+write_multi_lba:
+    PUSH AX
+    PUSH BX
+    PUSH CX
+    CALL write_lba_sector
+    POP CX
+    POP BX
+    POP AX
+    JC .wm_err
+    INC AX
+    ADD BX, 512
+    LOOP write_multi_lba
+    CLC
+    RET
+.wm_err:
+    STC
     RET
 
-; Input: AX = LBA, ES:BX = dest buffer
+; Input: AX = LBA, ES:BX = buffer
 read_lba_sector:
-    XOR DX, DX
-    MOV CX, 8           ; 8 sectors per track, 1 head
-    DIV CX              ; AX = cyl, DX = sec (0-based)
-    MOV CH, AL
-    MOV CL, DL
-    INC CL              ; 1-based sector
-    XOR DX, DX          ; Head 0, Drive 0
-    MOV AX, 0x0201      ; AH=02 read, AL=01 sector
+    CALL lba_to_chs
+    MOV AX, 0x0201
     INT 0x13
+    RET
+
+write_lba_sector:
+    CALL lba_to_chs
+    MOV AX, 0x0301
+    INT 0x13
+    RET
+
+lba_to_chs:
+    XOR DX, DX
+    DIV WORD [drv_spt]
+    MOV CL, DL
+    INC CL              ; Sector (1-based)
+    XOR DX, DX
+    DIV WORD [drv_heads]
+    MOV CH, AL          ; Cylinder
+    MOV DH, DL          ; Head
+    MOV DL, [op_drive]
     RET
 
 ; Input: AX = cluster -> Output: AX = next cluster
@@ -652,7 +1468,7 @@ next_fat12_cluster:
     MOV CX, AX
     MOV BX, AX
     SHR BX, 1
-    ADD BX, CX          ; BX = cluster * 1.5
+    ADD BX, CX
     MOV AX, [fat_buf + BX]
     TEST CX, 1
     JZ .even
@@ -665,13 +1481,91 @@ next_fat12_cluster:
     POP BX
     RET
 
-; Format ASCIIZ at SI into 11-byte uppercase space-padded name at name83_buf
+; Input: AX = cluster, BX = value (12-bit)
+set_fat12_entry:
+    PUSH CX
+    PUSH DX
+    PUSH SI
+    MOV CX, AX
+    MOV SI, AX
+    SHR SI, 1
+    ADD SI, CX
+    AND BX, 0x0FFF
+    TEST CX, 1
+    JZ .even
+    AND WORD [fat_buf + SI], 0x000F
+    SHL BX, 4
+    OR [fat_buf + SI], BX
+    JMP SHORT .done
+.even:
+    AND WORD [fat_buf + SI], 0xF000
+    OR [fat_buf + SI], BX
+.done:
+    POP SI
+    POP DX
+    POP CX
+    RET
+
+alloc_free_cluster:
+    MOV AX, 2
+.afc_loop:
+    CMP AX, [max_clus]
+    JAE .afc_full
+    PUSH AX
+    CALL next_fat12_cluster
+    OR AX, AX
+    POP AX
+    JZ .afc_hit
+    INC AX
+    JMP SHORT .afc_loop
+.afc_hit:
+    CLC
+    RET
+.afc_full:
+    STC
+    RET
+
+free_cluster_chain:
+    CMP AX, 2
+    JB .fcc_done
+    CMP AX, 0x0FF8
+    JAE .fcc_done
+    PUSH AX
+    CALL next_fat12_cluster
+    MOV CX, AX
+    POP AX
+    PUSH CX
+    XOR BX, BX
+    CALL set_fat12_entry
+    POP AX
+    JMP SHORT free_cluster_chain
+.fcc_done:
+    RET
+
+find_free_dir_entry:
+    MOV DI, dir_buf
+    MOV CX, [drv_root_ent]
+.ff_loop:
+    MOV AL, [DI]
+    OR AL, AL
+    JZ .ff_hit
+    CMP AL, 0xE5
+    JE .ff_hit
+    ADD DI, 32
+    LOOP .ff_loop
+    STC
+    RET
+.ff_hit:
+    CLC
+    RET
+
 format_83_name:
+    MOV AX, 0x0060
+    MOV ES, AX
     MOV DI, name83_buf
     MOV AL, ' '
     MOV CX, 11
     REP STOSB
-
     MOV DI, name83_buf
     MOV CX, 8
 .f_name:
@@ -688,7 +1582,6 @@ format_83_name:
     STOSB
     DEC CX
     JMP SHORT .f_name
-
 .f_ext_prep:
     MOV DI, name83_buf + 8
     MOV CX, 3
@@ -704,11 +1597,9 @@ format_83_name:
     STOSB
     DEC CX
     JMP SHORT .f_ext
-
 .f_done:
     RET
 
-; Format command name at SI as <NAME>.COM in name83_buf
 format_83_com:
     CALL format_83_name
     MOV BYTE [name83_buf + 8], 'C'
@@ -716,10 +1607,16 @@ format_83_com:
     MOV BYTE [name83_buf + 10], 'M'
     RET
 
-; Search name83_buf in dir_buf -> CF=0 and DI=entry, or CF=1 if not found
+format_83_exe:
+    CALL format_83_name
+    MOV BYTE [name83_buf + 8], 'E'
+    MOV BYTE [name83_buf + 9], 'X'
+    MOV BYTE [name83_buf + 10], 'E'
+    RET
+
 find_dir_entry:
     MOV BX, dir_buf
-    MOV CX, 64
+    MOV CX, [drv_root_ent]
 .fde_loop:
     CMP BYTE [BX], 0
     JE .fde_miss
@@ -755,7 +1652,6 @@ to_upper:
 .tu_done:
     RET
 
-; Compare ASCIIZ SI and DI -> CF=1 if equal
 str_eq:
     PUSH SI
     PUSH DI
@@ -786,7 +1682,6 @@ print_crlf:
     INT 0x21
     RET
 
-; Print unsigned 16-bit integer in AX
 print_dec:
     PUSH BX
     PUSH CX
@@ -812,29 +1707,34 @@ print_dec:
     RET
 
 ; =============================================================================
-; Data & Buffers
+; Strings
 ; =============================================================================
 msg_banner:
     DB 13, 10
     DB '========================================', 13, 10
-    DB '  MS-DOS 8086 Kernel v1.25 (FAT12 HLE)  ', 13, 10
+    DB '  MS-DOS 8086 Kernel v1.25 (R2 Drive C) ', 13, 10
     DB '  Type HELP for available commands.     ', 13, 10
     DB '========================================', 13, 10, '$'
 
 msg_prompt:    DB 13, 10, 'A:\>$'
 msg_ctrlc:     DB '^C', 13, 10, '$'
 msg_help:
-    DB 'Commands: HELP, VER, DIR, TYPE <FILE>, CLS, MEM, ECHO <TEXT>, REBOOT', 13, 10
-    DB 'External .COM programs (e.g. HELLO) run at 1000:0100 via INT 21h/20h.', 13, 10, '$'
+    DB 'Drives: A: (160KB RAM), C: (1.44MB R2 FAT12)', 13, 10
+    DB 'Commands: DIR, TYPE <F>, WRITE <F> <TXT>, COPY <S> <D>, DEL <F>', 13, 10
+    DB '          VER, MEM, CLS, ECHO <TXT>, REBOOT, or <.COM/.EXE name>', 13, 10, '$'
 msg_ver_pfx:   DB 'MS-DOS Version $'
 msg_mem_1:     DB 'Conventional Memory: $'
 msg_mem_2:     DB ' KB (655360 bytes)', 13, 10, '$'
-msg_dir_hdr:   DB ' Volume in drive A is MSDOS-8086', 13, 10, ' Directory of A:\', 13, 10, 13, 10, '$'
+msg_dir_hdr:   DB ' Volume in drive '
+msg_dir_ltr:   DB 'A is MSDOS-8086', 13, 10, ' Directory of :\', 13, 10, 13, 10, '$'
 msg_bytes:     DB ' bytes', 13, 10, '$'
 msg_dir_ftr:   DB ' File(s)', 13, 10, '$'
+msg_copied:    DB '        1 file(s) written.', 13, 10, '$'
+msg_deleted:   DB 'File deleted.', 13, 10, '$'
+msg_no_c:      DB 'Drive C: not mounted.', 13, 10, '$'
 msg_syntax:    DB 'Required parameter missing', 13, 10, '$'
 msg_not_found: DB 'File not found', 13, 10, '$'
-msg_disk_err:  DB 'Disk read error', 13, 10, '$'
+msg_disk_err:  DB 'Disk I/O error', 13, 10, '$'
 msg_bad_cmd:   DB 'Bad command or file name', 13, 10, '$'
 
 str_help:   DB 'HELP', 0
@@ -844,16 +1744,7 @@ str_mem:    DB 'MEM', 0
 str_echo:   DB 'ECHO', 0
 str_dir:    DB 'DIR', 0
 str_type:   DB 'TYPE', 0
+str_write:  DB 'WRITE', 0
+str_copy:   DB 'COPY', 0
+str_del:    DB 'DEL', 0
 str_reboot: DB 'REBOOT', 0
-
-shell_sp:    DW 0x7000
-cmd_start:   DW 0
-arg_ptr:     DW 0
-cur_cluster: DW 0
-rem_bytes:   DW 0
-name83_buf:  TIMES 12 DB 0
-cmd_upper:   TIMES 16 DB 0
-cmd_buf:     TIMES 80 DB 0
-sec_buf:     TIMES 512 DB 0
-fat_buf:     TIMES 512 DB 0
-dir_buf:     TIMES 2048 DB 0

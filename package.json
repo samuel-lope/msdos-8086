@@ -5,6 +5,9 @@
   "type": "module",
   "scripts": {
     "build:dos": "bash scripts/build-dos.sh && npx tsx scripts/pack-image.ts",
+    "seed:drive-c:dry": "npx tsx scripts/seed-drive-c.ts --dry-run && bash scripts/verify-bin.sh",
+    "seed:drive-c:local": "npx tsx scripts/seed-drive-c.ts --local",
+    "seed:drive-c:remote": "npx tsx scripts/seed-drive-c.ts --remote",
     "test": "vitest run",
     "typecheck": "tsc --noEmit",
     "dev": "wrangler dev",

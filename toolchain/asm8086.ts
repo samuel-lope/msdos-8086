@@ -287,7 +287,7 @@ function parseOperand(raw: string, state: AsmState): Operand {
   }
 
   // Far pointer seg:off
-  if (!s.includes("[") && s.includes(":")) {
+  if (!s.startsWith("'") && !s.startsWith('"') && !s.includes("[") && s.includes(":")) {
     const [segExpr, offExpr] = s.split(":").map((p) => p.trim());
     return { kind: "far", segExpr, offExpr };
   }
