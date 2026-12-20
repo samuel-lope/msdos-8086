@@ -34,6 +34,11 @@ exe_ip       EQU 0x222A
 exe_ss       EQU 0x222C
 exe_sp       EQU 0x222E
 exe_hdr_sz   EQU 0x2230
+src_drive    EQU 0x2232 ; COPY: drive da origem (0x00=A:, 0x80=C:)
+dst_drive    EQU 0x2233 ; COPY: drive do destino
+dst_bare     EQU 0x2234 ; COPY: destino era so "X:" (herda o nome da origem)
+dst_dir_ptr  EQU 0x2236 ; COPY: ponteiro da entrada de diretorio do destino
+dst_name_ptr EQU 0x2238 ; COPY: token do destino apos o prefixo de drive
 name83_buf   EQU 0x2240 ; 12 bytes
 name83_dst   EQU 0x2250 ; 12 bytes
 cmd_upper    EQU 0x2260 ; 16 bytes
@@ -823,6 +828,8 @@ cmd_type:
     RET
 
 .has_arg:
+    CALL parse_op_drive
+    CALL select_drive_geom
     CALL format_83_name
     CALL load_root_dir
     JC .type_disk_err
@@ -876,18 +883,21 @@ cmd_type:
 
 .type_done:
     CALL print_crlf
-    RET
+    JMP SHORT .type_restore
 
 .not_found:
     MOV DX, msg_not_found
     MOV AH, 0x09
     INT 0x21
-    RET
+    JMP SHORT .type_restore
 
 .type_disk_err:
     MOV DX, msg_disk_err
     MOV AH, 0x09
     INT 0x21
+.type_restore:
+    MOV AL, [cur_drive]
+    CALL select_drive_geom
     RET
 
 ; =============================================================================
@@ -903,6 +913,8 @@ cmd_write:
     RET
 
 .w_arg1:
+    CALL parse_op_drive
+    CALL select_drive_geom
     CALL format_83_name
     ; Find second argument after first space
     MOV SI, [arg_ptr]
@@ -944,7 +956,7 @@ cmd_write:
     MOV DX, msg_disk_err
     MOV AH, 0x09
     INT 0x21
-    RET
+    JMP .w_restore
 
 .w_alloc:
     ; DI = target dir entry
@@ -1024,16 +1036,22 @@ cmd_write:
     MOV DX, msg_copied
     MOV AH, 0x09
     INT 0x21
-    RET
+    JMP SHORT .w_restore
 
 .w_err:
     MOV DX, msg_disk_err
     MOV AH, 0x09
     INT 0x21
+.w_restore:
+    MOV AL, [cur_drive]
+    CALL select_drive_geom
     RET
 
 ; =============================================================================
-; COPY <SRC> <DST>
+; COPY <SRC> <DST> — cada operando pode ter prefixo de drive (A:/C:);
+; destino "nu" (so "X:") herda o nome da origem. Origem e destino podem
+; estar em drives diferentes: o laco de copia alterna a geometria e recarrega
+; a FAT do drive de cada fase (dir_buf/fat_buf sao unicos).
 ; =============================================================================
 cmd_copy:
     MOV SI, [arg_ptr]
@@ -1062,7 +1080,23 @@ cmd_copy:
     DEC SI
     MOV [arg2_ptr], SI
 
-    ; Format dst into name83_dst, src into name83_buf
+    ; Inspeciona o destino: prefixo de drive + destino "nu" (so "X:")
+    MOV SI, [arg2_ptr]
+    CALL parse_op_drive
+    MOV [dst_drive], AL
+    MOV [dst_name_ptr], SI
+    MOV BYTE [dst_bare], 0
+    CMP BYTE [SI], 0
+    JE .c_dst_bare
+    CMP BYTE [SI], ' '
+    JNE .c_dst_named
+.c_dst_bare:
+    MOV BYTE [dst_bare], 1
+.c_dst_named:
+    ; Destino nomeado: formata primeiro (name83_buf -> name83_dst)
+    CMP BYTE [dst_bare], 1
+    JE .c_src_fmt
+    MOV SI, [dst_name_ptr]
     CALL format_83_name
     MOV AX, 0x0060
     MOV ES, AX
@@ -1070,78 +1104,128 @@ cmd_copy:
     MOV DI, name83_dst
     MOV CX, 11
     REP MOVSB
-
+.c_src_fmt:
+    ; Origem: prefixo proprio + format (name83_buf = origem)
     MOV SI, [arg_ptr]
+    CALL parse_op_drive
+    MOV [src_drive], AL
     CALL format_83_name
-
+    CMP BYTE [dst_bare], 1
+    JNE .c_src_ok
+    MOV AX, 0x0060
+    MOV ES, AX
+    MOV SI, name83_buf
+    MOV DI, name83_dst
+    MOV CX, 11
+    REP MOVSB
+.c_src_ok:
+    ; Fase origem: geometria da origem, localiza a entrada
+    MOV AL, [src_drive]
+    CALL select_drive_geom
     CALL load_root_dir
-    JNC .c_r1
-    JMP .c_err
-.c_r1:
+    JNC .c_ok_1
+    JMP .c_err_restore
+.c_ok_1:
     CALL load_fat
-    JNC .c_f1
-    JMP .c_err
-.c_f1:
+    JNC .c_ok_2
+    JMP .c_err_restore
+.c_ok_2:
     CALL find_dir_entry
     JNC .c_found
     MOV DX, msg_not_found
     MOV AH, 0x09
     INT 0x21
-    RET
-
+    JMP .c_restore
 .c_found:
     MOV AX, [DI + 26]
     MOV [cur_cluster], AX
     MOV AX, [DI + 28]
     MOV [file_size], AX
 
-    ; Swap name83_dst -> name83_buf to check/create destination
+    ; Fase destino: geometria do destino, localiza/cria a entrada
+    MOV AL, [dst_drive]
+    CALL select_drive_geom
+    CALL load_root_dir
+    JNC .c_ok_3
+    JMP .c_err_restore
+.c_ok_3:
+    CALL load_fat
+    JNC .c_ok_4
+    JMP .c_err_restore
+.c_ok_4:
+    MOV AX, 0x0060
+    MOV ES, AX
     MOV SI, name83_dst
     MOV DI, name83_buf
     MOV CX, 11
     REP MOVSB
-
     CALL find_dir_entry
     JC .c_new_dst
+    MOV [dst_dir_ptr], DI
     MOV AX, [DI + 26]
     CALL free_cluster_chain
-    JMP SHORT .c_copy_loop_prep
-
+    CALL save_fat
+    JNC .c_ok_5
+    JMP .c_err_restore
+.c_ok_5:
+    JMP SHORT .c_prep
 .c_new_dst:
     CALL find_free_dir_entry
-    JNC .c_copy_loop_prep
-    JMP .c_err
-
-.c_copy_loop_prep:
-    ; DI = dst dir entry
-    PUSH DI
+    JNC .c_ok_6
+    JMP .c_err_restore
+.c_ok_6:
+    MOV [dst_dir_ptr], DI
+.c_prep:
     MOV WORD [first_clus], 0
     MOV WORD [prev_cluster], 0
 
 .c_loop:
     MOV AX, [cur_cluster]
     CMP AX, 2
-    JB .c_done_chain
+    JAE .c_chk2
+    JMP .c_done_chain
+.c_chk2:
     CMP AX, 0x0FF8
-    JAE .c_done_chain
+    JB .c_body
+    JMP .c_done_chain
+.c_body:
 
-    ; Read source sector
+    ; Le um setor da origem (geometria + FAT da origem) e avanca a cadeia
+    MOV AL, [src_drive]
+    CALL select_drive_geom
+    CALL load_fat
+    JNC .c_ok_7
+    JMP .c_err_restore
+.c_ok_7:
+    MOV AX, [cur_cluster]
     ADD AX, [drv_data_lba]
     SUB AX, 2
     MOV BX, sec_buf
     MOV CX, 0x0060
     MOV ES, CX
     CALL read_lba_sector
-    JC .c_pop_err
+    JNC .c_ok_8
+    JMP .c_err_restore
+.c_ok_8:
+    MOV AX, [cur_cluster]
+    CALL next_fat12_cluster
+    MOV [cur_cluster], AX
 
-    ; Allocate destination cluster
+    ; Aloca um cluster no destino (geometria + FAT do destino) e escreve
+    MOV AL, [dst_drive]
+    CALL select_drive_geom
+    CALL load_fat
+    JNC .c_ok_9
+    JMP .c_err_restore
+.c_ok_9:
     CALL alloc_free_cluster
-    JC .c_pop_err
+    JNC .c_ok_10
+    JMP .c_err_restore
+.c_ok_10:
     PUSH AX
     MOV BX, 0x0FFF
     CALL set_fat12_entry
     POP AX
-
     CMP WORD [first_clus], 0
     JNE .c_link_prev
     MOV [first_clus], AX
@@ -1152,56 +1236,60 @@ cmd_copy:
     MOV AX, [prev_cluster]
     CALL set_fat12_entry
     POP AX
-
 .c_write_sec:
     MOV [prev_cluster], AX
     ADD AX, [drv_data_lba]
     SUB AX, 2
     MOV BX, sec_buf
     CALL write_lba_sector
-    JC .c_pop_err
-
-    MOV AX, [cur_cluster]
-    CALL next_fat12_cluster
-    MOV [cur_cluster], AX
-    JMP SHORT .c_loop
+    JNC .c_ok_11
+    JMP .c_err_restore
+.c_ok_11:
+    CALL save_fat
+    JNC .c_ok_12
+    JMP .c_err_restore
+.c_ok_12:
+    JMP .c_loop
 
 .c_done_chain:
-    POP DI
+    ; Finaliza a entrada no diretorio do destino
+    MOV AL, [dst_drive]
+    CALL select_drive_geom
+    CALL load_root_dir
+    JNC .c_ok_13
+    JMP .c_err_restore
+.c_ok_13:
+    MOV DI, [dst_dir_ptr]
     PUSH DI
     MOV CX, 32
     XOR AL, AL
     REP STOSB
     POP DI
-
     PUSH DI
-    MOV SI, name83_buf
+    MOV SI, name83_dst
     MOV CX, 11
     REP MOVSB
     POP DI
-
     MOV BYTE [DI + 11], 0x20
     MOV AX, [first_clus]
     MOV [DI + 26], AX
     MOV AX, [file_size]
     MOV [DI + 28], AX
-
-    CALL save_fat
-    JC .c_err
     CALL save_root_dir
-    JC .c_err
-
+    JNC .c_ok_14
+    JMP .c_err_restore
+.c_ok_14:
     MOV DX, msg_copied
     MOV AH, 0x09
     INT 0x21
-    RET
-
-.c_pop_err:
-    POP DI
-.c_err:
+    JMP SHORT .c_restore
+.c_err_restore:
     MOV DX, msg_disk_err
     MOV AH, 0x09
     INT 0x21
+.c_restore:
+    MOV AL, [cur_drive]
+    CALL select_drive_geom
     RET
 
 ; =============================================================================
@@ -1216,6 +1304,8 @@ cmd_del:
     INT 0x21
     RET
 .d_arg:
+    CALL parse_op_drive
+    CALL select_drive_geom
     CALL format_83_name
     CALL load_root_dir
     JC .d_err
@@ -1226,7 +1316,7 @@ cmd_del:
     MOV DX, msg_not_found
     MOV AH, 0x09
     INT 0x21
-    RET
+    JMP .d_restore
 
 .d_found:
     MOV BYTE [DI], 0xE5
@@ -1239,12 +1329,15 @@ cmd_del:
     MOV DX, msg_deleted
     MOV AH, 0x09
     INT 0x21
-    RET
+    JMP SHORT .d_restore
 
 .d_err:
     MOV DX, msg_disk_err
     MOV AH, 0x09
     INT 0x21
+.d_restore:
+    MOV AL, [cur_drive]
+    CALL select_drive_geom
     RET
 
 ; =============================================================================
@@ -1524,6 +1617,33 @@ write_psp_tail:
 ; =============================================================================
 ; Drive Geometry & FAT12 Helpers
 ; =============================================================================
+; parse_op_drive: SI -> token de arquivo. Se houver prefixo "A:"/"C:" valido,
+; consome o prefixo e devolve AL = drive (0x00/0x80). Sem prefixo, devolve
+; AL = [cur_drive] e SI nao avanca. Clobbers: AL, SI.
+parse_op_drive:
+    CMP BYTE [SI], 0
+    JE .pod_none
+    CMP BYTE [SI + 1], ':'
+    JNE .pod_none
+    MOV AL, [SI]
+    CALL to_upper
+    CMP AL, 'A'
+    JE .pod_a
+    CMP AL, 'C'
+    JNE .pod_none
+    CMP BYTE [has_drive_c], 1
+    JNE .pod_none
+    ADD SI, 2
+    MOV AL, 0x80
+    RET
+.pod_a:
+    ADD SI, 2
+    XOR AL, AL
+    RET
+.pod_none:
+    MOV AL, [cur_drive]
+    RET
+
 ; Input: AL = 0x00 (A:) or 0x80 (C:)
 select_drive_geom:
     MOV [op_drive], AL
