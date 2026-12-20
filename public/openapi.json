@@ -1,0 +1,390 @@
+{
+  "openapi": "3.0.3",
+  "info": {
+    "title": "MS-DOS 8086 on Cloudflare Workers API",
+    "version": "2.0.0",
+    "description": "API de controle, terminal WebSocket/HTTP e gerenciamento de disco do emulador Intel 8086 + MS-DOS executando em Cloudflare Durable Objects com armazenamento híbrido DO SQLite + R2 (Drive C:)."
+  },
+  "servers": [
+    {
+      "url": "https://msdos-8086.slope.workers.dev",
+      "description": "Production (Cloudflare Workers)"
+    },
+    {
+      "url": "http://localhost:8787",
+      "description": "Local Development (wrangler dev)"
+    }
+  ],
+  "tags": [
+    {
+      "name": "Terminal",
+      "description": "Comunicação em tempo real (WebSocket) e entrada/reset via HTTP"
+    },
+    {
+      "name": "Drive C: Storage",
+      "description": "Persistência ACID em DO SQLite e restauração da imagem base v1.25/bin do R2"
+    },
+    {
+      "name": "Telemetry",
+      "description": "Estado da CPU 8086 (CS:IP, SS:SP, flags, ciclos) e métricas do disco"
+    }
+  ],
+  "paths": {
+    "/api/session/{id}/ws": {
+      "get": {
+        "tags": ["Terminal"],
+        "summary": "Conectar ao terminal via WebSocket bidirecional",
+        "description": "Atualiza a conexão HTTP para WebSocket (Hibernation API no `DosTerminalDO`).\n\n**Mensagens enviadas pelo servidor:** `init`, `output`, `reset`, `status`, `pong` (`WsServerMessage`).\n\n**Mensagens aceitas pelo cliente:** JSON `WsClientMessage` (`input`, `key`, `flush`, `reset`, `reset-drive`, `ping`) ou texto puro (tratado como `input`).",
+        "parameters": [
+          { "$ref": "#/components/parameters/SessionIdParam" }
+        ],
+        "responses": {
+          "101": {
+            "description": "Switching Protocols — conexão WebSocket estabelecida com o Durable Object da sessão."
+          },
+          "426": {
+            "description": "Upgrade Required — cabeçalho `Upgrade: websocket` ausente."
+          }
+        }
+      }
+    },
+    "/api/session/{id}/input": {
+      "post": {
+        "tags": ["Terminal"],
+        "summary": "Enviar entrada de teclado/ASCII para a sessão (fallback HTTP)",
+        "description": "Enfileira texto ASCII (`data`) ou uma tecla específica (`ascii` + `scancode` opcional) na fila `INT 16h` da BIOS HLE, executa até `MAX_STEPS_PER_SLICE` (50.000) ciclos da CPU 8086, faz flush atômico de blocos sujos no SQLite e retorna a saída drenada.",
+        "parameters": [
+          { "$ref": "#/components/parameters/SessionIdParam" }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": { "$ref": "#/components/schemas/InputRequest" },
+              "examples": {
+                "command": {
+                  "summary": "Executar comando DIR C:",
+                  "value": { "data": "DIR C:\r" }
+                },
+                "ctrlC": {
+                  "summary": "Enviar Ctrl+C (0x03)",
+                  "value": { "ascii": 3, "scancode": 46 }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Entrada processada e saída do terminal retornada.",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/InputResponse" }
+              }
+            }
+          },
+          "400": {
+            "description": "Corpo JSON inválido.",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/ErrorResponse" }
+              }
+            }
+          },
+          "405": {
+            "description": "Método HTTP não permitido.",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/ErrorResponse" }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/session/{id}/reset": {
+      "post": {
+        "tags": ["Terminal"],
+        "summary": "Reiniciar CPU 8086, RAM e BIOS (preserva Unidade C:)",
+        "description": "Executa warm/cold boot da máquina virtual 8086 a partir do setor `0000:7C00` da unidade A:, mantendo intactos os arquivos gravados na unidade C: da sessão.",
+        "parameters": [
+          { "$ref": "#/components/parameters/SessionIdParam" }
+        ],
+        "responses": {
+          "200": {
+            "description": "Máquina reiniciada com sucesso.",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/ResetResponse" }
+              }
+            }
+          },
+          "405": {
+            "description": "Método HTTP não permitido.",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/ErrorResponse" }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/session/{id}/flush": {
+      "post": {
+        "tags": ["Drive C: Storage"],
+        "summary": "Forçar gravação atômica de blocos pendentes da Unidade C:",
+        "description": "Executa `flush()` explícito no backend da unidade C: (`SqliteDriveC`), persistindo todos os blocos 4 KB sujos no SQLite do Durable Object dentro de uma única transação `transactionSync()`.",
+        "parameters": [
+          { "$ref": "#/components/parameters/SessionIdParam" }
+        ],
+        "responses": {
+          "200": {
+            "description": "Flush concluído com sucesso.",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/FlushResponse" }
+              }
+            }
+          },
+          "405": {
+            "description": "Método HTTP não permitido.",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/ErrorResponse" }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/session/{id}/reset-drive": {
+      "post": {
+        "tags": ["Drive C: Storage"],
+        "summary": "Restaurar Unidade C: para a imagem base de v1.25/bin no R2",
+        "description": "Apaga todos os blocos da unidade C: no SQLite da sessão, baixa novamente `drive-c/images/c-base.img` do bucket R2 `DOS_DRIVE_C` e reinicia a máquina virtual.",
+        "parameters": [
+          { "$ref": "#/components/parameters/SessionIdParam" }
+        ],
+        "responses": {
+          "200": {
+            "description": "Unidade C: restaurada e sistema reiniciado.",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/ResetResponse" }
+              }
+            }
+          },
+          "405": {
+            "description": "Método HTTP não permitido.",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/ErrorResponse" }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/session/{id}/status": {
+      "get": {
+        "tags": ["Telemetry"],
+        "summary": "Consultar registradores da CPU 8086 e métricas da Unidade C:",
+        "description": "Retorna o estado atual da CPU (`CS:IP`, `SS:SP`, `AX..DX`, `FLAGS`, `cycles`, `halted`, `waitingForInput`, `lastError`) e métricas do armazenamento da unidade C:.",
+        "parameters": [
+          { "$ref": "#/components/parameters/SessionIdParam" }
+        ],
+        "responses": {
+          "200": {
+            "description": "Estado atual da sessão.",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/StatusResponse" }
+              }
+            }
+          },
+          "405": {
+            "description": "Método HTTP não permitido.",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/ErrorResponse" }
+              }
+            }
+          }
+        }
+      }
+    }
+  },
+  "components": {
+    "parameters": {
+      "SessionIdParam": {
+        "name": "id",
+        "in": "path",
+        "required": true,
+        "description": "Identificador da sessão do Durable Object (`^[A-Za-z0-9_-]{1,64}$`).",
+        "schema": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9_-]{1,64}$",
+          "example": "default"
+        }
+      }
+    },
+    "schemas": {
+      "InputRequest": {
+        "type": "object",
+        "properties": {
+          "data": {
+            "type": "string",
+            "description": "Texto ASCII a enfileirar (LF `\\n` é convertido para CR `\\r`).",
+            "example": "VER\r"
+          },
+          "ascii": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 255,
+            "description": "Código ASCII único (ex.: `3` para Ctrl+C, `13` para Enter, `8` para Backspace)."
+          },
+          "scancode": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 255,
+            "description": "Scancode XT opcional retornado em `AH` na `INT 16h`."
+          }
+        }
+      },
+      "DriveCMetrics": {
+        "type": "object",
+        "required": [
+          "storageBackend",
+          "cacheHits",
+          "cacheMisses",
+          "sectorsRead",
+          "sectorsWritten",
+          "r2Gets",
+          "r2Puts",
+          "r2LatencyMs",
+          "dirtyBlocks",
+          "generation",
+          "etagConflicts",
+          "lastEtag",
+          "sqliteReads",
+          "sqliteWrites",
+          "txCommits"
+        ],
+        "properties": {
+          "storageBackend": {
+            "type": "string",
+            "enum": ["sqlite+r2-base", "r2-overlay", "r2-shared"]
+          },
+          "cacheHits": { "type": "integer", "example": 142 },
+          "cacheMisses": { "type": "integer", "example": 12 },
+          "sectorsRead": { "type": "integer", "example": 154 },
+          "sectorsWritten": { "type": "integer", "example": 4 },
+          "r2Gets": { "type": "integer", "example": 1 },
+          "r2Puts": { "type": "integer", "example": 0 },
+          "r2LatencyMs": { "type": "integer", "example": 38 },
+          "dirtyBlocks": { "type": "integer", "example": 0 },
+          "generation": { "type": "integer", "example": 2 },
+          "etagConflicts": { "type": "integer", "example": 0 },
+          "lastEtag": { "type": "string", "nullable": true, "example": null },
+          "sqliteReads": { "type": "integer", "example": 12 },
+          "sqliteWrites": { "type": "integer", "example": 40 },
+          "txCommits": { "type": "integer", "example": 2 }
+        }
+      },
+      "MachineStatus": {
+        "type": "object",
+        "required": [
+          "cs", "ip", "ss", "sp", "ax", "bx", "cx", "dx",
+          "flags", "cycles", "halted", "waitingForInput", "lastError", "driveC"
+        ],
+        "properties": {
+          "cs": { "type": "string", "example": "F000" },
+          "ip": { "type": "string", "example": "0058" },
+          "ss": { "type": "string", "example": "0060" },
+          "sp": { "type": "string", "example": "8FFA" },
+          "ax": { "type": "string", "example": "0000" },
+          "bx": { "type": "string", "example": "0007" },
+          "cx": { "type": "string", "example": "0000" },
+          "dx": { "type": "string", "example": "0000" },
+          "flags": { "type": "string", "example": "0246" },
+          "cycles": { "type": "integer", "example": 18420 },
+          "halted": { "type": "boolean", "example": false },
+          "waitingForInput": { "type": "boolean", "example": true },
+          "lastError": { "type": "string", "nullable": true, "example": null },
+          "driveC": { "$ref": "#/components/schemas/DriveCMetrics" }
+        }
+      },
+      "InputResponse": {
+        "type": "object",
+        "required": ["ok", "output", "status"],
+        "properties": {
+          "ok": { "type": "boolean", "example": true },
+          "output": { "type": "string", "example": "VER\r\nMS-DOS Version 1.25\r\n\r\nC:\\>" },
+          "status": { "$ref": "#/components/schemas/MachineStatus" }
+        }
+      },
+      "ResetResponse": {
+        "type": "object",
+        "required": ["ok", "output", "status"],
+        "properties": {
+          "ok": { "type": "boolean", "example": true },
+          "output": { "type": "string" },
+          "status": { "$ref": "#/components/schemas/MachineStatus" }
+        }
+      },
+      "FlushResponse": {
+        "type": "object",
+        "required": ["ok", "flushedBlocks", "generation", "etag", "status"],
+        "properties": {
+          "ok": { "type": "boolean", "example": true },
+          "flushedBlocks": { "type": "integer", "example": 2 },
+          "generation": { "type": "integer", "example": 3 },
+          "etag": { "type": "string", "nullable": true, "example": null },
+          "status": { "$ref": "#/components/schemas/MachineStatus" }
+        }
+      },
+      "StatusResponse": {
+        "type": "object",
+        "required": ["ok", "status"],
+        "properties": {
+          "ok": { "type": "boolean", "example": true },
+          "status": { "$ref": "#/components/schemas/MachineStatus" }
+        }
+      },
+      "ErrorResponse": {
+        "type": "object",
+        "required": ["ok", "error"],
+        "properties": {
+          "ok": { "type": "boolean", "example": false },
+          "error": { "type": "string", "example": "Invalid JSON body" }
+        }
+      },
+      "WsClientMessage": {
+        "type": "object",
+        "required": ["type"],
+        "properties": {
+          "type": {
+            "type": "string",
+            "enum": ["input", "key", "flush", "reset", "reset-drive", "ping"]
+          },
+          "data": { "type": "string" },
+          "ascii": { "type": "integer" },
+          "scancode": { "type": "integer" }
+        }
+      },
+      "WsServerMessage": {
+        "type": "object",
+        "required": ["type", "status"],
+        "properties": {
+          "type": {
+            "type": "string",
+            "enum": ["init", "output", "reset", "status", "pong"]
+          },
+          "output": { "type": "string" },
+          "status": { "$ref": "#/components/schemas/MachineStatus" }
+        }
+      }
+    }
+  }
+}

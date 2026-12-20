@@ -1,0 +1,56 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>MS-DOS 8086 — Swagger API Docs</title>
+  <link rel="stylesheet" href="https://unpkg.com/swagger-ui-dist@5/swagger-ui.css" />
+  <style>
+    body {
+      margin: 0;
+      background: #fafafa;
+      font-family: system-ui, -apple-system, sans-serif;
+    }
+    .topbar-custom {
+      background: #0d1410;
+      color: #33ff66;
+      padding: 12px 20px;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      border-bottom: 1px solid #1e3326;
+      font-family: ui-monospace, Menlo, Consolas, monospace;
+    }
+    .topbar-custom a {
+      color: #33ff66;
+      text-decoration: none;
+      border: 1px solid #1e3326;
+      padding: 5px 12px;
+      border-radius: 6px;
+      font-size: 13px;
+    }
+    .topbar-custom a:hover {
+      background: #173021;
+    }
+  </style>
+</head>
+<body>
+  <div class="topbar-custom">
+    <strong>MS-DOS 8086 — OpenAPI 3.0.3 / Swagger</strong>
+    <div>
+      <a href="/openapi.json" target="_blank" rel="noopener">openapi.json</a>
+      <a href="/">← Terminal</a>
+    </div>
+  </div>
+  <div id="swagger-ui"></div>
+  <script src="https://unpkg.com/swagger-ui-dist@5/swagger-ui-bundle.js"></script>
+  <script>
+    window.ui = SwaggerUIBundle({
+      url: "/openapi.json",
+      dom_id: "#swagger-ui",
+      deepLinking: true,
+      presets: [SwaggerUIBundle.presets.apis]
+    });
+  </script>
+</body>
+</html>

@@ -90,7 +90,7 @@
       width: 130px;
     }
 
-    button {
+    button, a.nav-btn {
       background: #102016;
       color: var(--phosphor);
       border: 1px solid var(--border);
@@ -99,9 +99,10 @@
       font-family: inherit;
       font-size: 12px;
       cursor: pointer;
+      text-decoration: none;
       transition: background 0.15s ease, border-color 0.15s ease;
     }
-    button:hover { background: #173021; border-color: var(--phosphor-dim); }
+    button:hover, a.nav-btn:hover { background: #173021; border-color: var(--phosphor-dim); }
     button:active { transform: translateY(1px); }
     button.danger { color: var(--danger); border-color: #552222; }
     button.danger:hover { background: #261010; border-color: var(--danger); }
@@ -186,6 +187,7 @@
       <button id="resetDriveBtn" type="button" class="danger">Reset C:</button>
       <button id="ctrlCBtn" type="button" class="danger">Ctrl+C</button>
       <button id="resetBtn" type="button" class="danger">Reset</button>
+      <a class="nav-btn" href="/docs/" target="_blank" rel="noopener">API Docs</a>
     </div>
   </header>
 

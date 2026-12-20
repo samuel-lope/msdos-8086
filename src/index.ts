@@ -12,6 +12,10 @@ function jsonResponse(data: unknown, status = 200): Response {
 export default {
   async fetch(request: Request, env: Env): Promise<Response> {
     const url = new URL(request.url);
+    if (url.pathname === "/swagger" || url.pathname === "/api/docs") {
+      return Response.redirect(new URL("/docs/", url.origin).toString(), 302);
+    }
+
     const match = url.pathname.match(
       /^\/api\/session\/([A-Za-z0-9_-]{1,64})\/(ws|input|reset|flush|reset-drive|status)$/
     );
