@@ -315,4 +315,45 @@ describe("MS-DOS v1.25/bin & INT 21h FCB/0Ah Compatibility", () => {
     const byeOut = runSync(cpu, bus, bios);
     expect(byeOut).toContain("C:\\>");
   });
+
+  it("seeded BASIC.COM (TBASIC binary under the BASIC name) opens Tiny BASIC", async () => {
+    // Mirrors scripts/seed-drive-c.ts: on the seeded Drive C: image the
+    // name BASIC.COM carries the standalone TBASIC binary (owner decision
+    // 2026-12-20), because the genuine 1.25 BASIC.COM needs the absent
+    // IBM Cassette BASIC ROM.
+    const tbasicPath = path.resolve("build/tbasic.com");
+    if (!fs.existsSync(tbasicPath)) return;
+    const files = [
+      { name: "BASIC.COM", data: new Uint8Array(fs.readFileSync(tbasicPath)) }
+    ];
+    const { image } = buildFat12DriveCImage(files);
+    const sql = new MockSqlStorage();
+    const driveC = new SqliteDriveC(sql, (fn) => sql.transactionSync(fn), {
+      get: async () => ({ arrayBuffer: async () => image.buffer })
+    } as unknown as R2Bucket, "basic-alias-test");
+    await driveC.ensureSeededFromR2();
+
+    const bus = new Bus8086();
+    const cpu = new CPU8086();
+    const bios = new BiosHLE();
+    cpu.onBiosTrap = (v, c, b) => bios.handleInterrupt(v, c, b);
+    bus.loadDisk(getDosBootImage());
+    bus.attachDriveC(driveC);
+    bios.boot(cpu, bus);
+    runSync(cpu, bus, bios);
+
+    bios.enqueueAscii("BASIC\r");
+    const banner = runSync(cpu, bus, bios);
+    expect(cpu.halted).toBe(false);
+    expect(banner).toContain("Tiny BASIC 8086");
+    expect(banner).not.toContain("Cassette BASIC ROM");
+
+    bios.enqueueAscii("PRINT 6*7\r");
+    const out = runSync(cpu, bus, bios);
+    expect(out).toContain("42");
+
+    bios.enqueueAscii("BYE\r");
+    const byeOut = runSync(cpu, bus, bios);
+    expect(byeOut).toContain("C:\\>");
+  });
 });
