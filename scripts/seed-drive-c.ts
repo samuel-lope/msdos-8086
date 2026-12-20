@@ -370,6 +370,27 @@ async function runCli(): Promise<void> {
     fs.writeFileSync(path.join(binDir, "README.TXT"), readme);
   }
 
+  // BASIC alias (owner decision, 2026-12-20): the genuine MS-DOS 1.25
+  // BASIC.COM is only a disk layer over the IBM PC Cassette BASIC ROM
+  // (F600:0000), which this machine does not have, so running it just
+  // prints the INT 18h "ROM not present" notice. On the seeded Drive C:
+  // image, the name BASIC.COM therefore carries the standalone TBASIC
+  // binary (toolchain/asm/tbasic.asm, built by `npm run build:dos`), so
+  // the BASIC command opens a working BASIC. BASICA.COM stays genuine
+  // (and still shows the ROM notice). The genuine BASIC.COM remains in
+  // build/v1.25-bin and in the microsoft/MS-DOS source.
+  const basicEntry = files.find((f) => f.name === "BASIC.COM");
+  if (basicEntry) {
+    const tbasicPath = path.join(rootDir, "build", "tbasic.com");
+    if (!fs.existsSync(tbasicPath)) {
+      throw new Error("build/tbasic.com not found — run `npm run build:dos` before seeding");
+    }
+    basicEntry.data = new Uint8Array(fs.readFileSync(tbasicPath));
+    console.log(
+      `[seed-drive-c] BASIC.COM aliased to TBASIC (${basicEntry.data.length}B) on the Drive C: image`
+    );
+  }
+
   const { image, manifest, blocks } = buildFat12DriveCImage(files);
   const baseImgPath = path.join(imagesDir, "c-base.img");
   const manifestPath = path.join(outDir, "manifest.json");
