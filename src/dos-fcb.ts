@@ -312,7 +312,7 @@ export class DosFcbBridge {
           cpu.al = 0xff;
           return true;
         }
-        for (let i = 0; i < fat.length; i++) bus.writeSegByte(0x0800, 0x0100 + i, fat[i]);
+        bus.writeBytesSeg(0x0800, 0x0100, fat);
         cpu.ds = 0x0800;
         cpu.bx = 0x0100;
         cpu.al = 1; // 1 sector/cluster
