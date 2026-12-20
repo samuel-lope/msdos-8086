@@ -195,7 +195,13 @@ export class BiosHLE {
         return true;
       case 0x1a:
         if (cpu.ah === 0x00) {
-          const ticks = Math.floor(cpu.cycles / 100) & 0xffffffff;
+          // Timer ticks since midnight at 18.2065 Hz (PIT 1193182/65536),
+          // from the real wall clock — matches INT 21h AH=2Ah/2Ch.
+          const now = new Date();
+          const msSinceMidnight =
+            ((now.getHours() * 60 + now.getMinutes()) * 60 + now.getSeconds()) * 1000 +
+            now.getMilliseconds();
+          const ticks = Math.floor((msSinceMidnight * 1193182) / 65536000) & 0xffffffff;
           cpu.cx = (ticks >>> 16) & 0xffff;
           cpu.dx = ticks & 0xffff;
           cpu.al = 0;

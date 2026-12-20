@@ -98,6 +98,9 @@ function rleDecode(b64: string, expectedLen: number): Uint8Array {
 
 export class Bus8086 {
   readonly ram = new Uint8Array(RAM_SIZE);
+  /** Machine policy: guest writes at/above ROM_START are ignored (BIOS ROM area).
+   *  Conformance harnesses disable this to model flat writable RAM. */
+  romWriteProtect = true;
   private portHandlers = new Map<number, IoPortHandler>();
   private portLatches = new Map<number, number>();
   private disk: Uint8Array | null = null;
@@ -149,7 +152,7 @@ export class Bus8086 {
 
   writeByte(physAddr: number, val: number): void {
     const addr = physAddr & 0xfffff;
-    if (addr >= ROM_START) return; // ROM area is read-only to guest instructions
+    if (this.romWriteProtect && addr >= ROM_START) return; // ROM area is read-only to guest instructions
     this.ram[addr] = val & 0xff;
   }
 
