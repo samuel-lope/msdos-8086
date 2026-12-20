@@ -90,7 +90,7 @@ export class DosFcbBridge {
     if (!disk) return false;
     const start = lba * 512;
     if (start < 0 || start + count * 512 > disk.length) return false;
-    disk.set(data.subarray(0, count * 512), start);
+    bus.writeDiskBytes(start, data.subarray(0, count * 512));
     return true;
   }
 

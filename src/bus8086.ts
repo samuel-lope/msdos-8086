@@ -7,6 +7,12 @@ export const VRAM_START = 0xb8000; // CGA text VRAM
 export const VRAM_END = 0xc0000;
 export const ROM_START = 0xf0000; // BIOS ROM area (read-only to guest)
 
+/** Persistence granularity: RAM and the A: disk image are stored as 4 KB
+ *  pages in the Durable Object's SQLite, one BLOB row per non-zero page.
+ *  Only pages written since the last persist are rewritten. */
+export const PAGE_SIZE = 4096;
+export const RAM_PAGES = RAM_SIZE / PAGE_SIZE; // 256
+
 export interface IoPortHandler {
   inByte?(port: number): number;
   outByte?(port: number, val: number): void;
@@ -31,6 +37,12 @@ export interface DiskTransferResult {
 export interface BusSnapshot {
   ramRleBase64: string;
   diskRleBase64: string | null;
+  geometry: DiskGeometry;
+  portLatches: Record<string, number>;
+}
+
+/** The small, non-page part of the bus state (stored as JSON in the DO). */
+export interface BusMeta {
   geometry: DiskGeometry;
   portLatches: Record<string, number>;
 }
@@ -105,6 +117,11 @@ export class Bus8086 {
   private portLatches = new Map<number, number>();
   private disk: Uint8Array | null = null;
   private driveC: DriveCBackend | null = null;
+  /** Dirty-page bitmaps for incremental persistence (1 = written since the
+   *  last successful persist). Plain arrays: marking is one indexed store on
+   *  the write path, no allocation and no Set overhead per byte. */
+  private ramPageDirty = new Uint8Array(RAM_PAGES);
+  private diskPageDirty = new Uint8Array(0);
   private geometry: DiskGeometry = {
     sectorsPerTrack: 8,
     heads: 1,
@@ -139,6 +156,7 @@ export class Bus8086 {
 
   reset(): void {
     this.ram.fill(0);
+    this.ramPageDirty.fill(1); // every stored page must be re-evaluated (zeroed)
     this.installDefaultPortStubs();
   }
 
@@ -154,16 +172,21 @@ export class Bus8086 {
     const addr = physAddr & 0xfffff;
     if (this.romWriteProtect && addr >= ROM_START) return; // ROM area is read-only to guest instructions
     this.ram[addr] = val & 0xff;
+    this.ramPageDirty[addr >> 12] = 1;
   }
 
   writeRomByte(physAddr: number, val: number): void {
-    this.ram[physAddr & 0xfffff] = val & 0xff;
+    const addr = physAddr & 0xfffff;
+    this.ram[addr] = val & 0xff;
+    this.ramPageDirty[addr >> 12] = 1;
   }
 
   writeRomBytes(physAddr: number, data: Uint8Array): void {
     let addr = physAddr & 0xfffff;
     for (let i = 0; i < data.length; i++) {
-      this.ram[(addr + i) & 0xfffff] = data[i];
+      const a = (addr + i) & 0xfffff;
+      this.ram[a] = data[i];
+      this.ramPageDirty[a >> 12] = 1;
     }
   }
 
@@ -240,6 +263,7 @@ export class Bus8086 {
 
   loadDisk(image: Uint8Array, geometry?: Partial<DiskGeometry>): void {
     this.disk = new Uint8Array(image);
+    this.diskPageDirty = new Uint8Array(Math.ceil(this.disk.length / PAGE_SIZE)).fill(1);
     if (geometry) {
       this.geometry = { ...this.geometry, ...geometry };
     }
@@ -247,6 +271,18 @@ export class Bus8086 {
 
   getDisk(): Uint8Array | null {
     return this.disk;
+  }
+
+  /** Write bytes into the A: disk image, marking the affected pages dirty.
+   *  Direct writes to the array returned by getDisk() bypass persistence
+   *  tracking — use this instead. */
+  writeDiskBytes(offset: number, data: Uint8Array): void {
+    if (!this.disk) return;
+    if (offset < 0 || offset + data.length > this.disk.length) return;
+    this.disk.set(data, offset);
+    const first = Math.floor(offset / PAGE_SIZE);
+    const last = Math.floor((offset + data.length - 1) / PAGE_SIZE);
+    for (let p = first; p <= last; p++) this.diskPageDirty[p] = 1;
   }
 
   attachDriveC(driveC: DriveCBackend | null): void {
@@ -401,6 +437,7 @@ export class Bus8086 {
       for (let b = 0; b < secSize; b++) {
         this.disk[byteStart + b] = this.readSegByte(srcSeg, (off + b) & 0xffff);
       }
+      this.diskPageDirty[Math.floor(byteStart / PAGE_SIZE)] = 1; // a 512 B sector never spans two 4 KB pages
       off = (off + secSize) & 0xffff;
       transferred++;
     }
@@ -431,9 +468,103 @@ export class Bus8086 {
     } else {
       this.disk = null;
     }
+    this.diskPageDirty = new Uint8Array(this.disk ? Math.ceil(this.disk.length / PAGE_SIZE) : 0);
     this.portLatches.clear();
     for (const [k, v] of Object.entries(snap.portLatches)) {
       this.portLatches.set(Number(k), v);
+    }
+  }
+
+  // --- Incremental page persistence (used by the Durable Object) ---
+
+  serializeBusMeta(): BusMeta {
+    const latches: Record<string, number> = {};
+    for (const [k, v] of this.portLatches.entries()) {
+      latches[String(k)] = v;
+    }
+    return { geometry: { ...this.geometry }, portLatches: latches };
+  }
+
+  restoreBusMeta(meta: BusMeta): void {
+    this.geometry = { ...meta.geometry };
+    this.portLatches.clear();
+    for (const [k, v] of Object.entries(meta.portLatches)) {
+      this.portLatches.set(Number(k), v);
+    }
+  }
+
+  hasDirtyPages(): boolean {
+    for (let i = 0; i < this.ramPageDirty.length; i++) if (this.ramPageDirty[i]) return true;
+    for (let i = 0; i < this.diskPageDirty.length; i++) if (this.diskPageDirty[i]) return true;
+    return false;
+  }
+
+  /** Page indices written since the last clearDirtyPages(). */
+  peekDirtyPages(): { ram: number[]; disk: number[] } {
+    const ram: number[] = [];
+    const disk: number[] = [];
+    for (let i = 0; i < this.ramPageDirty.length; i++) if (this.ramPageDirty[i]) ram.push(i);
+    for (let i = 0; i < this.diskPageDirty.length; i++) if (this.diskPageDirty[i]) disk.push(i);
+    return { ram, disk };
+  }
+
+  clearDirtyPages(ram: number[], disk: number[]): void {
+    for (const p of ram) this.ramPageDirty[p] = 0;
+    for (const p of disk) this.diskPageDirty[p] = 0;
+  }
+
+  markAllPagesDirty(): void {
+    this.ramPageDirty.fill(1);
+    this.diskPageDirty.fill(1);
+  }
+
+  /** Copy of a RAM page (safe to hand to storage; not a live view). */
+  readRamPage(page: number): Uint8Array {
+    const start = page * PAGE_SIZE;
+    return this.ram.slice(start, start + PAGE_SIZE);
+  }
+
+  readDiskPage(page: number): Uint8Array | null {
+    if (!this.disk) return null;
+    const start = page * PAGE_SIZE;
+    if (start >= this.disk.length) return null;
+    return this.disk.slice(start, Math.min(start + PAGE_SIZE, this.disk.length));
+  }
+
+  ramPageIsZero(page: number): boolean {
+    const start = page * PAGE_SIZE;
+    for (let i = start; i < start + PAGE_SIZE; i++) if (this.ram[i] !== 0) return false;
+    return true;
+  }
+
+  diskPageIsZero(page: number): boolean {
+    if (!this.disk) return true;
+    const start = page * PAGE_SIZE;
+    const end = Math.min(start + PAGE_SIZE, this.disk.length);
+    for (let i = start; i < end; i++) if (this.disk[i] !== 0) return false;
+    return true;
+  }
+
+  /** Restore RAM and the A: disk from stored pages. Pages absent from the
+   *  maps read back as zeros (they were never stored). Bus meta (geometry,
+   *  port latches) must be restored first: the disk size derives from it. */
+  loadPages(ramPages: Map<number, Uint8Array>, diskPages: Map<number, Uint8Array> | null): void {
+    this.ram.fill(0);
+    for (const [page, data] of ramPages) {
+      this.ram.set(data.subarray(0, PAGE_SIZE), page * PAGE_SIZE);
+    }
+    this.ramPageDirty.fill(0);
+    if (diskPages) {
+      const totalBytes =
+        this.geometry.cylinders * this.geometry.heads * this.geometry.sectorsPerTrack * this.geometry.sectorSize;
+      this.disk = new Uint8Array(totalBytes);
+      for (const [page, data] of diskPages) {
+        this.disk.set(data, page * PAGE_SIZE);
+      }
+      this.diskPageDirty = new Uint8Array(Math.ceil(totalBytes / PAGE_SIZE));
+    } else {
+      this.disk = null;
+      this.diskPageDirty = new Uint8Array(0);
     }
   }
 }

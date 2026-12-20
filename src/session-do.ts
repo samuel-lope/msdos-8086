@@ -1,5 +1,5 @@
 import { DurableObject } from "cloudflare:workers";
-import { Bus8086, type BusSnapshot } from "./bus8086.js";
+import { Bus8086, type BusMeta, type BusSnapshot } from "./bus8086.js";
 import { CPU8086, type CpuSnapshot } from "./cpu8086.js";
 import { BiosHLE, type BiosSnapshot } from "./bios.js";
 import { getDosBootImage } from "./dos-image.js";
@@ -9,7 +9,13 @@ import {
   type SqliteDriveSnapshot
 } from "./sqlite-drive.js";
 
-export const MAX_STEPS_PER_SLICE = 50_000;
+/** Hard step ceiling per slice (safety net). The effective limit is the
+ *  wall-clock budget below: a slice runs until the machine halts, waits for
+ *  input, or the budget elapses — so long programs no longer advance in
+ *  fixed 50k-step quanta separated by a 25 ms alarm. */
+export const MAX_STEPS_PER_SLICE = 2_000_000;
+export const SLICE_BUDGET_MS = 8;
+const ALARM_CONTINUATION_MS = 5;
 const MAX_PREFETCHES_PER_SLICE = 64;
 const MAX_TERM_HISTORY = 16_384;
 
@@ -36,12 +42,25 @@ export interface MachineStatus {
   driveC: DriveCMetrics;
 }
 
+/** Legacy whole-snapshot format (pre Phase B). Read once for migration. */
 interface PersistedSnapshot {
   sessionId: string;
   cpu: CpuSnapshot;
   bus: BusSnapshot;
   bios: BiosSnapshot;
   driveC: SqliteDriveSnapshot;
+}
+
+/** Phase B format: small JSON meta in machine_meta + memory as 4 KB BLOB
+ *  pages in mem_pages (kind 0 = RAM, kind 1 = A: disk). Only pages written
+ *  since the previous persist are rewritten; all-zero pages are not stored. */
+interface PersistedMeta {
+  sessionId: string;
+  cpu: CpuSnapshot;
+  bios: BiosSnapshot;
+  driveC: SqliteDriveSnapshot;
+  busMeta: BusMeta;
+  hasDisk: boolean;
 }
 
 function hex4(n: number): string {
@@ -56,6 +75,11 @@ export class DosTerminalDO extends DurableObject<Env> {
   private sessionId: string;
   private termHistory = "";
   private initialized = false;
+  /** Set whenever CPU/BIOS/bus-meta state moved since the last persist. */
+  private metaDirty = false;
+  /** A legacy machine_state row exists and must be dropped after the first
+   *  successful new-format persist. */
+  private legacySnapshotPending = false;
 
   constructor(ctx: DurableObjectState, env: Env) {
     super(ctx, env);
@@ -78,6 +102,55 @@ export class DosTerminalDO extends DurableObject<Env> {
           updated_at INTEGER NOT NULL
         )
       `);
+      this.ctx.storage.sql.exec(`
+        CREATE TABLE IF NOT EXISTS machine_meta (
+          id INTEGER PRIMARY KEY CHECK (id = 1),
+          state TEXT NOT NULL,
+          term_history TEXT NOT NULL,
+          updated_at INTEGER NOT NULL
+        )
+      `);
+      this.ctx.storage.sql.exec(`
+        CREATE TABLE IF NOT EXISTS mem_pages (
+          kind INTEGER NOT NULL,
+          page INTEGER NOT NULL,
+          data BLOB NOT NULL,
+          PRIMARY KEY (kind, page)
+        )
+      `);
+
+      const metaRows = this.ctx.storage.sql
+        .exec<{ state: string; term_history: string }>(
+          "SELECT state, term_history FROM machine_meta WHERE id = 1"
+        )
+        .toArray();
+
+      if (metaRows.length > 0) {
+        const parsed = JSON.parse(metaRows[0].state) as PersistedMeta;
+        this.sessionId = parsed.sessionId || this.sessionId;
+        this.driveC.setSessionId(this.sessionId);
+        this.cpu.deserializeSnapshot(parsed.cpu);
+        this.bios.deserializeBios(parsed.bios);
+        if (parsed.driveC) {
+          this.driveC.deserializeState(parsed.driveC);
+        }
+        this.bus.restoreBusMeta(parsed.busMeta);
+        const ramPages = new Map<number, Uint8Array>();
+        const diskPages = new Map<number, Uint8Array>();
+        const pageRows = this.ctx.storage.sql
+          .exec<{ kind: number; page: number; data: ArrayBuffer }>(
+            "SELECT kind, page, data FROM mem_pages"
+          )
+          .toArray();
+        for (const row of pageRows) {
+          (row.kind === 0 ? ramPages : diskPages).set(row.page, new Uint8Array(row.data));
+        }
+        this.bus.loadPages(ramPages, parsed.hasDisk ? diskPages : null);
+        this.bus.attachDriveC(this.driveC);
+        this.termHistory = metaRows[0].term_history;
+        this.initialized = true;
+        return;
+      }
 
       const rows = this.ctx.storage.sql
         .exec<{ snapshot: string; term_history: string }>(
@@ -86,6 +159,8 @@ export class DosTerminalDO extends DurableObject<Env> {
         .toArray();
 
       if (rows.length > 0) {
+        // Legacy whole-snapshot row: restore it, then let the first
+        // new-format persist rewrite everything as pages and drop the row.
         const parsed = JSON.parse(rows[0].snapshot) as PersistedSnapshot;
         this.sessionId = parsed.sessionId || this.sessionId;
         this.driveC.setSessionId(this.sessionId);
@@ -97,6 +172,9 @@ export class DosTerminalDO extends DurableObject<Env> {
         }
         this.bus.attachDriveC(this.driveC);
         this.termHistory = rows[0].term_history;
+        this.bus.markAllPagesDirty();
+        this.metaDirty = true;
+        this.legacySnapshotPending = true;
         this.initialized = true;
       }
     });
@@ -139,11 +217,18 @@ export class DosTerminalDO extends DurableObject<Env> {
 
   private async runSliceAsync(): Promise<string> {
     let prefetches = 0;
+    let steps = 0;
+    const startedAt = performance.now();
     for (let i = 0; i < MAX_STEPS_PER_SLICE; i++) {
       if (this.cpu.halted) break;
       if (this.cpu.waitingForInput && !this.bios.hasPendingKeys()) break;
 
       this.cpu.step(this.bus);
+      steps++;
+
+      // Time-boxed slices: check the wall clock every 1024 steps so the
+      // per-step overhead stays negligible.
+      if ((steps & 1023) === 0 && performance.now() - startedAt >= SLICE_BUDGET_MS) break;
 
       if (this.bios.pendingDiskPrefetch) {
         if (prefetches >= MAX_PREFETCHES_PER_SLICE) break;
@@ -153,6 +238,7 @@ export class DosTerminalDO extends DurableObject<Env> {
         prefetches++;
       }
     }
+    if (steps > 0) this.metaDirty = true;
 
     const output = this.bios.drainOutput();
     this.appendHistory(output);
@@ -176,30 +262,74 @@ export class DosTerminalDO extends DurableObject<Env> {
     return output;
   }
 
+  /** Incremental persist: rewrites only the memory pages the guest wrote
+   *  since the previous persist (raw 4 KB BLOBs — no RLE, no base64, no
+   *  whole-RAM JSON), plus the small JSON meta when the machine state moved.
+   *  All-zero pages are deleted instead of stored. When nothing changed the
+   *  call is a no-op, which makes idle alarm cycles free. */
   private persistState(): void {
-    const snap: PersistedSnapshot = {
-      sessionId: this.sessionId,
-      cpu: this.cpu.serializeSnapshot(),
-      bus: this.bus.serializeBus(),
-      bios: this.bios.serializeBios(),
-      driveC: this.driveC.serializeState()
-    };
-    this.ctx.storage.sql.exec(
-      `INSERT INTO machine_state (id, snapshot, term_history, updated_at)
-       VALUES (1, ?, ?, ?)
-       ON CONFLICT(id) DO UPDATE SET
-         snapshot = excluded.snapshot,
-         term_history = excluded.term_history,
-         updated_at = excluded.updated_at`,
-      JSON.stringify(snap),
-      this.termHistory,
-      Date.now()
-    );
+    const { ram, disk } = this.bus.peekDirtyPages();
+    if (!this.metaDirty && ram.length === 0 && disk.length === 0) return;
+
+    const sql = this.ctx.storage.sql;
+    this.ctx.storage.transactionSync(() => {
+      if (this.metaDirty) {
+        const meta: PersistedMeta = {
+          sessionId: this.sessionId,
+          cpu: this.cpu.serializeSnapshot(),
+          bios: this.bios.serializeBios(),
+          driveC: this.driveC.serializeState(),
+          busMeta: this.bus.serializeBusMeta(),
+          hasDisk: this.bus.getDisk() !== null
+        };
+        sql.exec(
+          `INSERT INTO machine_meta (id, state, term_history, updated_at)
+           VALUES (1, ?, ?, ?)
+           ON CONFLICT(id) DO UPDATE SET
+             state = excluded.state,
+             term_history = excluded.term_history,
+             updated_at = excluded.updated_at`,
+          JSON.stringify(meta),
+          this.termHistory,
+          Date.now()
+        );
+      }
+      for (const page of ram) {
+        if (this.bus.ramPageIsZero(page)) {
+          sql.exec("DELETE FROM mem_pages WHERE kind = 0 AND page = ?", page);
+        } else {
+          sql.exec(
+            "INSERT OR REPLACE INTO mem_pages (kind, page, data) VALUES (0, ?, ?)",
+            page,
+            this.bus.readRamPage(page)
+          );
+        }
+      }
+      for (const page of disk) {
+        const data = this.bus.readDiskPage(page);
+        if (data === null || this.bus.diskPageIsZero(page)) {
+          sql.exec("DELETE FROM mem_pages WHERE kind = 1 AND page = ?", page);
+        } else {
+          sql.exec(
+            "INSERT OR REPLACE INTO mem_pages (kind, page, data) VALUES (1, ?, ?)",
+            page,
+            data
+          );
+        }
+      }
+      if (this.legacySnapshotPending) {
+        sql.exec("DELETE FROM machine_state WHERE id = 1");
+        this.legacySnapshotPending = false;
+      }
+    });
+
+    this.bus.clearDirtyPages(ram, disk);
+    this.metaDirty = false;
   }
 
   private async maybeScheduleAlarm(): Promise<void> {
     if (!this.cpu.halted && (!this.cpu.waitingForInput || this.bios.hasPendingKeys())) {
-      await this.ctx.storage.setAlarm(Date.now() + 25);
+      await this.ctx.storage.setAlarm(Date.now() + ALARM_CONTINUATION_MS);
     }
   }
 
