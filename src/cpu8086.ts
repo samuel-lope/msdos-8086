@@ -234,7 +234,7 @@ export class CPU8086 {
       this.lastError = `Null IVT vector 0x${vec.toString(16).padStart(2, "0").toUpperCase()}`;
       return false;
     }
-    this.push(bus, this.flags);
+    this.push(bus, this.flags | 0xf000); // bits 12-15 read as 1 on the 8086
     this.push(bus, this.cs);
     this.push(bus, this.ip);
     this.setFlag(FLAG_IF, false);
@@ -332,6 +332,7 @@ export class CPU8086 {
         res = (a | b) & 0xff;
         this.setFlag(FLAG_CF, false);
         this.setFlag(FLAG_OF, false);
+        this.setFlag(FLAG_AF, false); // 8086 silicon clears AF on logic ops (Intel docs: "undefined")
         this.updateSZP8(res);
         return res;
       case 2: // ADC
@@ -352,6 +353,7 @@ export class CPU8086 {
         res = (a & b) & 0xff;
         this.setFlag(FLAG_CF, false);
         this.setFlag(FLAG_OF, false);
+        this.setFlag(FLAG_AF, false); // idem OR
         this.updateSZP8(res);
         return res;
       case 5: // SUB
@@ -366,6 +368,7 @@ export class CPU8086 {
         res = (a ^ b) & 0xff;
         this.setFlag(FLAG_CF, false);
         this.setFlag(FLAG_OF, false);
+        this.setFlag(FLAG_AF, false); // idem OR
         this.updateSZP8(res);
         return res;
       default:
@@ -388,6 +391,7 @@ export class CPU8086 {
         res = (a | b) & 0xffff;
         this.setFlag(FLAG_CF, false);
         this.setFlag(FLAG_OF, false);
+        this.setFlag(FLAG_AF, false); // 8086 silicon clears AF on logic ops
         this.updateSZP16(res);
         return res;
       case 2: // ADC
@@ -408,6 +412,7 @@ export class CPU8086 {
         res = (a & b) & 0xffff;
         this.setFlag(FLAG_CF, false);
         this.setFlag(FLAG_OF, false);
+        this.setFlag(FLAG_AF, false); // idem OR
         this.updateSZP16(res);
         return res;
       case 5: // SUB
@@ -422,6 +427,7 @@ export class CPU8086 {
         res = (a ^ b) & 0xffff;
         this.setFlag(FLAG_CF, false);
         this.setFlag(FLAG_OF, false);
+        this.setFlag(FLAG_AF, false); // idem OR
         this.updateSZP16(res);
         return res;
       default:
@@ -430,8 +436,16 @@ export class CPU8086 {
   }
 
   private shift8(op: number, val: number, count: number): number {
-    const cnt = count & 0x1f;
+    const cnt = count & 0xff; // 8086 uses the full count (masking to 5 bits is an 80286+ behavior)
     if (cnt === 0) return val & 0xff;
+    // SETMO: on the 8086 the shift group /6 is not SAL — it sets the operand to
+    // all ones and reports flags of the all-ones result (CF=0, SF=1, ZF=0, PF=1;
+    // AF/OF undefined). Verified against SingleStepTests/8088 (D0-D3 /6).
+    if ((op & 7) === 6) {
+      this.setFlag(FLAG_CF, false);
+      this.updateSZP8(0xff);
+      return 0xff;
+    }
     let v = val & 0xff;
     for (let i = 0; i < cnt; i++) {
       const cf = this.getFlag(FLAG_CF) ? 1 : 0;
@@ -496,8 +510,14 @@ export class CPU8086 {
   }
 
   private shift16(op: number, val: number, count: number): number {
-    const cnt = count & 0x1f;
+    const cnt = count & 0xff; // 8086 uses the full count (no 5-bit mask)
     if (cnt === 0) return val & 0xffff;
+    // SETMO (see shift8): /6 sets the operand to all ones.
+    if ((op & 7) === 6) {
+      this.setFlag(FLAG_CF, false);
+      this.updateSZP16(0xffff);
+      return 0xffff;
+    }
     let v = val & 0xffff;
     for (let i = 0; i < cnt; i++) {
       const cf = this.getFlag(FLAG_CF) ? 1 : 0;
@@ -658,6 +678,15 @@ export class CPU8086 {
   }
 
   private execOpcode(bus: Bus8086, op: number, segOvr: number | null, repMode: 0 | 1 | 2): void {
+    // 8086 decoder aliases (the original decoder ignores these bits; the 80186
+    // meanings do not exist on the 8086): 60-6F decode as Jcc 70-7F, and
+    // C0/C1/C8/C9 decode as C2/C3/CA/CB (RET/RETF).
+    if ((op & 0xf0) === 0x60) op |= 0x10;
+    else if (op === 0xc0) op = 0xc2;
+    else if (op === 0xc1) op = 0xc3;
+    else if (op === 0xc8) op = 0xca;
+    else if (op === 0xc9) op = 0xcb;
+
     // 0x00..0x3F: ALU r/m, reg / imm and segment push/pop
     if ((op & 0xc0) === 0x00) {
       const sub = op & 7;
@@ -670,40 +699,58 @@ export class CPU8086 {
         }
         // DAA (27), DAS (2F), AAA (37), AAS (3F)
         if (op === 0x27) {
+          // DAA — 8086 silicon rule (matches SingleStepTests/8088 100%): the
+          // stage-2 test sees oldAL + 6 only when stage 1 was triggered by the
+          // low nibble alone (not by AF); stage 2 alone decides outgoing CF.
           const oldAl = this.al;
           const oldCf = this.getFlag(FLAG_CF);
-          this.setFlag(FLAG_CF, false);
-          if ((oldAl & 0x0f) > 9 || this.getFlag(FLAG_AF)) {
-            this.al = oldAl + 6;
-            this.setFlag(FLAG_CF, oldCf || oldAl + 6 > 0xff);
+          const nibbleAdj = (oldAl & 0x0f) > 9;
+          const afAdj = nibbleAdj || this.getFlag(FLAG_AF);
+          const testAl = nibbleAdj && !this.getFlag(FLAG_AF) ? oldAl + 6 : oldAl;
+          const stage2 = testAl > 0x9f || oldCf;
+          if (afAdj) {
+            this.al = (oldAl + 6) & 0xff;
             this.setFlag(FLAG_AF, true);
-          } else this.setFlag(FLAG_AF, false);
-          if (oldAl > 0x99 || oldCf) {
-            this.al = this.al + 0x60;
+          } else {
+            this.setFlag(FLAG_AF, false);
+          }
+          if (stage2) {
+            this.al = (this.al + 0x60) & 0xff;
             this.setFlag(FLAG_CF, true);
+          } else {
+            this.setFlag(FLAG_CF, false);
           }
           this.updateSZP8(this.al);
           return;
         }
         if (op === 0x2f) {
+          // DAS — 8086 silicon rule (matches SingleStepTests/8088 100%): stage 2
+          // fires on oldAL > 0x9F, old CF, or oldAL in 0x9A..0x9F when stage 1
+          // was triggered by the low nibble alone; it alone decides outgoing CF.
           const oldAl = this.al;
           const oldCf = this.getFlag(FLAG_CF);
-          this.setFlag(FLAG_CF, false);
-          if ((oldAl & 0x0f) > 9 || this.getFlag(FLAG_AF)) {
-            this.al = oldAl - 6;
-            this.setFlag(FLAG_CF, oldCf || oldAl - 6 < 0);
+          const nibbleAdj = (oldAl & 0x0f) > 9;
+          const afAdj = nibbleAdj || this.getFlag(FLAG_AF);
+          const stage2 = oldAl > 0x9f || oldCf || (nibbleAdj && !this.getFlag(FLAG_AF) && oldAl >= 0x9a);
+          if (afAdj) {
+            this.al = (oldAl - 6) & 0xff;
             this.setFlag(FLAG_AF, true);
           } else this.setFlag(FLAG_AF, false);
-          if (oldAl > 0x99 || oldCf) {
-            this.al = this.al - 0x60;
+          if (stage2) {
+            this.al = (this.al - 0x60) & 0xff;
             this.setFlag(FLAG_CF, true);
+          } else {
+            this.setFlag(FLAG_CF, false);
           }
           this.updateSZP8(this.al);
           return;
         }
         if (op === 0x37) {
+          // AAA — byte-sized steps: AH += 1 and AL += 6 are independent
+          // (adding 0x0106 to AX double-counts the carry out of AL).
           if ((this.al & 0x0f) > 9 || this.getFlag(FLAG_AF)) {
-            this.ax = (this.ax + 0x0106) & 0xffff;
+            this.ah = (this.ah + 1) & 0xff;
+            this.al = (this.al + 6) & 0xff;
             this.setFlag(FLAG_AF, true);
             this.setFlag(FLAG_CF, true);
           } else {
@@ -714,9 +761,11 @@ export class CPU8086 {
           return;
         }
         if (op === 0x3f) {
+          // AAS — byte-sized steps (subtracting 6 from AX borrows into AH,
+          // then AH -= 1 would count the borrow twice).
           if ((this.al & 0x0f) > 9 || this.getFlag(FLAG_AF)) {
-            this.ax = (this.ax - 6) & 0xffff;
             this.ah = (this.ah - 1) & 0xff;
+            this.al = (this.al - 6) & 0xff;
             this.setFlag(FLAG_AF, true);
             this.setFlag(FLAG_CF, true);
           } else {
@@ -780,7 +829,9 @@ export class CPU8086 {
 
     // 0x50..0x5F: PUSH / POP r16
     if (op >= 0x50 && op <= 0x57) {
-      this.push(bus, this.getReg16(op & 7));
+      const reg = op & 7;
+      // 8086 quirk: PUSH SP pushes the already-decremented SP (80186+ pushes the old value)
+      this.push(bus, reg === 4 ? (this.sp - 2) & 0xffff : this.getReg16(reg));
       return;
     }
     if (op >= 0x58 && op <= 0x5f) {
@@ -904,7 +955,7 @@ export class CPU8086 {
       return;
     }
     if (op === 0x9b) return; // WAIT
-    if (op === 0x9c) { this.push(bus, this.flags); return; } // PUSHF
+    if (op === 0x9c) { this.push(bus, this.flags | 0xf000); return; } // PUSHF (bits 12-15 read as 1 on the 8086)
     if (op === 0x9d) { this.flags = (this.pop(bus) & 0x0fff) | 0x0002; return; } // POPF
     if (op === 0x9e) { this.flags = (this.flags & 0xff00) | (this.ah & 0xd5) | 0x0002; return; } // SAHF
     if (op === 0x9f) { this.ah = this.flags & 0xff; return; } // LAHF
@@ -1208,9 +1259,13 @@ export class CPU8086 {
         }
         case 6: { // DIV r/m8
           if (v === 0) { this.irq(bus, 0); return; }
-          const q = Math.floor(this.ax / v);
-          const r = this.ax % v;
+          // Exact integer fix-up: float division can round across the
+          // overflow boundary (quotient 0xFF vs 0x100) for large dividends.
+          let q = Math.floor(this.ax / v);
+          while ((q + 1) * v <= this.ax) q++;
+          while (q * v > this.ax) q--;
           if (q > 0xff) { this.irq(bus, 0); return; }
+          const r = this.ax - q * v;
           this.al = q;
           this.ah = r;
           break;
@@ -1219,9 +1274,18 @@ export class CPU8086 {
           if (v === 0) { this.irq(bus, 0); return; }
           const sa = this.ax & 0x8000 ? this.ax - 65536 : this.ax;
           const sb = v & 0x80 ? v - 256 : v;
-          const q = Math.trunc(sa / sb);
-          const r = sa % sb;
-          if (q < -128 || q > 127) { this.irq(bus, 0); return; }
+          const av = Math.abs(sb), ad = Math.abs(sa);
+          let aq = Math.floor(ad / av);
+          while ((aq + 1) * av <= ad) aq++;
+          while (aq * av > ad) aq--;
+          // 8086 overflow test is on the quotient MAGNITUDE: |q| = 128 traps
+          // even though -128 would fit in a signed byte (verified vs the suite).
+          if (aq > 127) { this.irq(bus, 0); return; }
+          let q = (sa < 0) !== (sb < 0) ? -aq : aq;
+          const r = sa - q * sb;
+          // 8086 quirk (SingleStepTests/8088): with a REP prefix (F2/F3) the
+          // final sign correction of IDIV is inverted — the quotient is negated.
+          if (repMode !== 0) q = -q;
           this.al = q & 0xff;
           this.ah = r & 0xff;
           break;
@@ -1268,11 +1332,13 @@ export class CPU8086 {
         case 6: { // DIV r/m16
           if (v === 0) { this.irq(bus, 0); return; }
           const dividend = ((this.dx << 16) >>> 0) + this.ax;
-          const q = Math.floor(dividend / v);
-          const r = dividend % v;
+          // Exact integer fix-up around the overflow boundary (see DIV r/m8).
+          let q = Math.floor(dividend / v);
+          while ((q + 1) * v <= dividend) q++;
+          while (q * v > dividend) q--;
           if (q > 0xffff) { this.irq(bus, 0); return; }
           this.ax = q;
-          this.dx = r;
+          this.dx = dividend - q * v;
           break;
         }
         case 7: { // IDIV r/m16
@@ -1280,9 +1346,16 @@ export class CPU8086 {
           const hi = this.dx & 0x8000 ? this.dx - 65536 : this.dx;
           const dividend = hi * 65536 + this.ax;
           const sb = v & 0x8000 ? v - 65536 : v;
-          const q = Math.trunc(dividend / sb);
-          const r = dividend % sb;
-          if (q < -32768 || q > 32767) { this.irq(bus, 0); return; }
+          const av = Math.abs(sb), ad = Math.abs(dividend);
+          let aq = Math.floor(ad / av);
+          while ((aq + 1) * av <= ad) aq++;
+          while (aq * av > ad) aq--;
+          // Magnitude overflow test, as in IDIV r/m8 (|q| = 32768 traps).
+          if (aq > 32767) { this.irq(bus, 0); return; }
+          let q = (dividend < 0) !== (sb < 0) ? -aq : aq;
+          const r = dividend - q * sb;
+          // 8086 REP-prefix quirk: quotient sign is inverted (see IDIV r/m8).
+          if (repMode !== 0) q = -q;
           this.ax = q & 0xffff;
           this.dx = r & 0xffff;
           break;
@@ -1349,9 +1422,17 @@ export class CPU8086 {
           break;
         }
         case 6:
-          this.push(bus, this.readRM16(bus, m));
+        case 7: // 8086 decodes FF /6 and /7 both as PUSH r/m16
+          this.push(bus, m.mod === 3 && m.rm === 4 ? (this.sp - 2) & 0xffff : this.readRM16(bus, m));
           break;
       }
+      return;
+    }
+
+    // 0xD8..0xDF: ESC (x87) — on an FPU-less machine the instruction only
+    // fetches its ModR/M (and displacement); no architectural state changes.
+    if (op >= 0xd8 && op <= 0xdf) {
+      this.decodeModRM(bus, segOvr);
       return;
     }
 

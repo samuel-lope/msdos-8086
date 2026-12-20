@@ -1385,7 +1385,17 @@ try_run_ext:
     ADD AX, 0x1010
     MOV [CS:exe_cs], AX
 
-    ; Copy image payload from (2000 + hdr_paras):0000 to 1010:0000 (up to 32KB)
+    ; Copy image payload from (2000 + hdr_paras):0000 to 1010:0000.
+    ; The word count derives from the loaded file size (BX = bytes read,
+    ; sector-rounded) minus the header bytes, so images larger than 32KB
+    ; are copied in full (LINK.EXE has a 39,280-byte image; a fixed 32KB
+    ; copy truncated its entry point and it executed zeros).
+    MOV AX, [CS:exe_hdr_sz]
+    MOV CL, 4
+    SHL AX, CL
+    MOV CX, BX
+    SUB CX, AX
+    SHR CX, 1
     MOV AX, 0x2000
     ADD AX, [CS:exe_hdr_sz]
     MOV DS, AX
@@ -1393,7 +1403,6 @@ try_run_ext:
     MOV ES, AX
     XOR SI, SI
     XOR DI, DI
-    MOV CX, 0x4000
     CLD
     REP MOVSW
 

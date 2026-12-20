@@ -301,12 +301,23 @@ export class DosFcbBridge {
           cpu.al = 0xff;
           return true;
         }
-        bus.writeSegByte(0x0040, 0x00f0, layout.mediaByte);
-        cpu.ds = 0x0040;
-        cpu.bx = 0x00f0;
+        // DOS 1.x contract: DS:BX points at the FAT itself in memory (the
+        // media ID byte is FAT[0]) and callers like CHKDSK walk the cluster
+        // chains straight from there. Publish a real copy of the drive's FAT
+        // in a scratch page at 0800:0100 (free RAM between the kernel
+        // buffers and the program load segment at 1000:0000). The offset is
+        // non-zero on purpose: CHKDSK rejects a null BX as an invalid drive.
+        const fat = this.readLba(bus, layout, layout.fatLba, layout.fatSectors);
+        if (!fat) {
+          cpu.al = 0xff;
+          return true;
+        }
+        for (let i = 0; i < fat.length; i++) bus.writeSegByte(0x0800, 0x0100 + i, fat[i]);
+        cpu.ds = 0x0800;
+        cpu.bx = 0x0100;
         cpu.al = 1; // 1 sector/cluster
         cpu.cx = 512;
-        cpu.dx = layout.maxCluster - 2;
+        cpu.dx = layout.maxCluster - 1; // clusters are numbered 2..maxCluster
         return true;
       }
 
@@ -647,19 +658,23 @@ export class DosFcbBridge {
         return true;
       }
 
-      case 0x2a: // Get Date
-        cpu.cx = 1982;
-        cpu.dh = 8;
-        cpu.dl = 12;
-        cpu.al = 4;
+      case 0x2a: { // Get Date — real wall clock
+        const now = new Date();
+        cpu.cx = now.getFullYear();
+        cpu.dh = now.getMonth() + 1;
+        cpu.dl = now.getDate();
+        cpu.al = now.getDay(); // 0 = Sunday
         return true;
+      }
 
-      case 0x2c: // Get Time
-        cpu.ch = 12;
-        cpu.cl = 0;
-        cpu.dh = 0;
-        cpu.dl = 0;
+      case 0x2c: { // Get Time — real wall clock
+        const now = new Date();
+        cpu.ch = now.getHours();
+        cpu.cl = now.getMinutes();
+        cpu.dh = now.getSeconds();
+        cpu.dl = Math.floor(now.getMilliseconds() / 10);
         return true;
+      }
 
       default:
         return false;

@@ -164,6 +164,87 @@ describe("MS-DOS v1.25/bin & INT 21h FCB/0Ah Compatibility", () => {
     expect(edlinExit).toContain("C:\\>");
   });
 
+  it("runs CHKDSK.COM to completion, LINK.EXE to its prompt and SETCLOCK.COM without halting (Phase D)", async () => {
+    const binDir = path.resolve("build/v1.25-bin");
+    const names = ["CHKDSK.COM", "LINK.EXE", "SETCLOCK.COM", "COMMAND.COM"];
+    if (names.some((n) => !fs.existsSync(path.join(binDir, n)))) {
+      return;
+    }
+    const allFiles = fs.readdirSync(binDir).sort().map((f) => ({
+      name: f,
+      data: new Uint8Array(fs.readFileSync(path.join(binDir, f)))
+    }));
+
+    async function freshMachine() {
+      const { image } = buildFat12DriveCImage(allFiles);
+      const sql = new MockSqlStorage();
+      const driveC = new SqliteDriveC(sql, (fn) => sql.transactionSync(fn), {
+        get: async () => ({ arrayBuffer: async () => image.buffer })
+      } as unknown as R2Bucket, "v125-phase-d");
+      await driveC.ensureSeededFromR2();
+      const bus = new Bus8086();
+      const cpu = new CPU8086();
+      const bios = new BiosHLE();
+      cpu.onBiosTrap = (v, c, b) => bios.handleInterrupt(v, c, b);
+      bus.loadDisk(getDosBootImage());
+      bus.attachDriveC(driveC);
+      bios.boot(cpu, bus);
+      runSync(cpu, bus, bios);
+      bios.drainOutput();
+      return { cpu, bus, bios };
+    }
+
+    // CHKDSK: used to die on an invalid opcode, then wandered off following
+    // a fake FAT pointer from INT 21h AH=1Bh. It must print its full report
+    // and return to the prompt.
+    {
+      const { cpu, bus, bios } = await freshMachine();
+      bios.enqueueAscii("CHKDSK\r");
+      const out = runSync(cpu, bus, bios, 1_000_000);
+      expect(cpu.halted).toBe(false);
+      expect(out).toContain("bytes total disk space");
+      expect(out).toContain("bytes total memory");
+      expect(out).toContain("C:\\>");
+    }
+
+    // LINK: its 39,280-byte MZ image exceeds the kernel loader's old fixed
+    // 32KB copy, which truncated its entry point. It must reach the
+    // "Object Modules [.OBJ]:" prompt and wait for input.
+    {
+      const { cpu, bus, bios } = await freshMachine();
+      bios.enqueueAscii("LINK\r");
+      const out = runSync(cpu, bus, bios, 1_000_000);
+      expect(cpu.halted).toBe(false);
+      expect(out).toContain("Linker");
+      expect(out).toContain("Object Modules [.OBJ]:");
+      expect(cpu.waitingForInput).toBe(true);
+    }
+
+    // SETCLOCK: used to die on an invalid opcode. It must load its resident
+    // processors and return to the prompt without halting.
+    {
+      const { cpu, bus, bios } = await freshMachine();
+      bios.enqueueAscii("SETCLOCK\r");
+      const out = runSync(cpu, bus, bios, 1_000_000);
+      expect(cpu.halted).toBe(false);
+      expect(out).toContain("resident DATE/TIME processors loaded");
+      expect(out).toContain("C:\\>");
+    }
+
+    // COMMAND.COM as a nested shell: the resident part reloads its
+    // transient portion from A:\COMMAND.COM (period-correct DOS 1.25
+    // behaviour). The demo floppy in A: has no COMMAND.COM, so it must ask
+    // for the DOS disk — and must not halt.
+    {
+      const { cpu, bus, bios } = await freshMachine();
+      bios.enqueueAscii("COMMAND\r");
+      const out = runSync(cpu, bus, bios, 1_000_000);
+      expect(cpu.halted).toBe(false);
+      expect(out).toContain("Insert DOS disk in drive A");
+      expect(cpu.waitingForInput).toBe(true);
+    }
+  });
+
   it("traps BASIC.COM IBM F600 ROM jump cleanly and runs standalone TBASIC.COM", async () => {
     const binDir = path.resolve("build/v1.25-bin");
     const basicPath = path.join(binDir, "BASIC.COM");
