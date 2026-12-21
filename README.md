@@ -2,8 +2,8 @@
 
 Emulador completo de processador **Intel 8086** em TypeScript estrito (runtime V8), executando MS-DOS montado a partir de código-fonte assembly (`boot.asm`, `doskernel.asm`, `hello.asm`, `tbasic.asm`) com unidade **A:** (disquete 160 KB em RAM) e unidade **C:** persistente (FAT12 1.44 MB) em **Cloudflare Durable Object SQLite + R2**, pré-populada com os binários de `microsoft/MS-DOS/tree/main/v1.25/bin`.
 
-- **Terminal Web**: `https://msdos-8086.slope.workers.dev/`
-- **Swagger UI (OpenAPI 3.0.3)**: `https://msdos-8086.slope.workers.dev/docs/` (ou `/swagger`, `/openapi.json`)
+- **Terminal Web**: `https://msdos.samuellopes.com.br/`
+- **Swagger UI (OpenAPI 3.0.3)**: `https://msdos.samuellopes.com.br/docs/` (ou `/swagger`, `/openapi.json`)
 
 ---
 
@@ -69,16 +69,16 @@ A especificação completa da API está disponível em:
 
 ### Exemplos `curl`
 ```bash
-# Consultar status e métricas da sessão "default"
-curl -s https://msdos-8086.slope.workers.dev/api/session/default/status | jq
+# Consultar status e métricas da sua sessão (troque "minha-sessao" pela chave da sua sessão)
+curl -s https://msdos.samuellopes.com.br/api/session/minha-sessao/status | jq
 
 # Executar comando via HTTP fallback
-curl -s -X POST https://msdos-8086.slope.workers.dev/api/session/default/input \
+curl -s -X POST https://msdos.samuellopes.com.br/api/session/minha-sessao/input \
   -H 'content-type: application/json' \
   -d '{"data":"VER\r"}' | jq
 
 # Forçar flush atômico da Unidade C:
-curl -s -X POST https://msdos-8086.slope.workers.dev/api/session/default/flush | jq
+curl -s -X POST https://msdos.samuellopes.com.br/api/session/minha-sessao/flush | jq
 ```
 
 ---
