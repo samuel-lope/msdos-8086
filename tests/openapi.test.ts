@@ -16,6 +16,7 @@ describe("OpenAPI 3.0.3 / Swagger Specification", () => {
     expect(spec.info.title).toContain("MS-DOS 8086");
 
     const expectedPaths: Array<[string, string]> = [
+      ["/api/session", "post"],
       ["/api/session/{id}/ws", "get"],
       ["/api/session/{id}/input", "post"],
       ["/api/session/{id}/reset", "post"],
