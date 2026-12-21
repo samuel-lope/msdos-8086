@@ -9,6 +9,18 @@ function jsonResponse(data: unknown, status = 200): Response {
   });
 }
 
+const SESSION_ID_ALPHABET = "abcdefghijkmnpqrstuvwxyz23456789";
+
+function generateSessionId(length = 16): string {
+  const bytes = new Uint8Array(length);
+  crypto.getRandomValues(bytes);
+  let id = "";
+  for (let i = 0; i < length; i++) {
+    id += SESSION_ID_ALPHABET[bytes[i]! % SESSION_ID_ALPHABET.length];
+  }
+  return id;
+}
+
 export default {
   async fetch(request: Request, env: Env): Promise<Response> {
     const url = new URL(request.url);
@@ -19,6 +31,15 @@ export default {
       url.pathname === "/api/docs"
     ) {
       return Response.redirect(new URL("/docs/", url.origin).toString(), 302);
+    }
+
+    if (url.pathname === "/api/session" && request.method === "POST") {
+      // Cunha o id de uma sessão nova (o msdos-8086 não tinha geração no
+      // servidor; o basic-m6502 tinha e ganhou o endpoint equivalente,
+      // POST /session). A sessão nasce no primeiro uso (ws/input/reset/
+      // status); aqui só se gera o id, único e imprevisível, para o
+      // terminal no uniterm ter certeza de que a sessão é do usuário.
+      return jsonResponse({ ok: true, sessionId: generateSessionId() }, 201);
     }
 
     const match = url.pathname.match(

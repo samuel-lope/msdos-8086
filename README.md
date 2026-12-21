@@ -60,6 +60,7 @@ A especificação completa da API está disponível em:
 
 | Método | Rota | Descrição |
 |---|---|---|
+| `POST` | `/api/session` | Cria uma sessão nova e devolve o `sessionId` (slug de 16 caracteres) |
 | `GET` | `/api/session/:id/ws` | WebSocket bidirecional (Hibernation API) para terminal em tempo real |
 | `POST` | `/api/session/:id/input` | Envia texto ASCII (`data`) ou tecla (`ascii`, `scancode`) via HTTP |
 | `POST` | `/api/session/:id/reset` | Reinicia CPU, RAM e BIOS preservando a Unidade C: |

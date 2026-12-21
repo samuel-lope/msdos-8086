@@ -2,7 +2,7 @@
   "openapi": "3.0.3",
   "info": {
     "title": "MS-DOS 8086 on Cloudflare Workers API",
-    "version": "2.0.1",
+    "version": "2.1.0",
     "description": "API de controle, terminal WebSocket/HTTP e gerenciamento de disco do emulador Intel 8086 + MS-DOS executando em Cloudflare Durable Objects com armazenamento híbrido DO SQLite + R2 (Drive C:)."
   },
   "servers": [
@@ -34,6 +34,53 @@
     }
   ],
   "paths": {
+    "/api/session": {
+
+      "post": {
+
+        "tags": ["Terminal"],
+
+        "summary": "Criar uma sessão nova (gera o id)",
+
+        "description": "Cunha o id de uma sessão nova: um slug aleatório de 16 caracteres, único e imprevisível (o mesmo formato do basic-m6502, POST /session). A sessão em si nasce no primeiro uso (ws, input, reset ou status); este endpoint só gera o id, para o cliente (o terminal no uniterm) ter certeza de que a sessão aberta é dele.",
+
+        "responses": {
+
+          "201": {
+
+            "description": "Id da sessão criada.",
+
+            "content": {
+
+              "application/json": {
+
+                "schema": {
+
+                  "type": "object",
+
+                  "required": ["ok", "sessionId"],
+
+                  "properties": {
+
+                    "ok": { "type": "boolean", "example": true },
+
+                    "sessionId": { "type": "string", "minLength": 16, "maxLength": 16, "pattern": "^[a-km-np-z2-9]+$", "example": "k8m4p9x2v7q3n5r1" }
+
+                  }
+
+                }
+
+              }
+
+            }
+
+          }
+        }
+
+      }
+
+    },
+
     "/api/session/{id}/ws": {
       "get": {
         "tags": ["Terminal"],
@@ -229,7 +276,7 @@
         "schema": {
           "type": "string",
           "pattern": "^[A-Za-z0-9_-]{1,64}$",
-          "example": "default"
+          "example": "k8m4p9x2v7q3n5r1"
         }
       }
     },
