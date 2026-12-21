@@ -33,13 +33,30 @@ export default {
       return Response.redirect(new URL("/docs/", url.origin).toString(), 302);
     }
 
+    if (url.pathname === "/api/session" && request.method === "OPTIONS") {
+      // Preflight do fetch cross-origin do uniterm (a cunhagem é o único
+      // endpoint da API chamado de outra origem).
+      return new Response(null, {
+        status: 204,
+        headers: {
+          "access-control-allow-origin": "*",
+          "access-control-allow-methods": "POST, OPTIONS",
+          "access-control-allow-headers": "content-type",
+          "access-control-max-age": "86400"
+        }
+      });
+    }
+
     if (url.pathname === "/api/session" && request.method === "POST") {
       // Cunha o id de uma sessão nova (o msdos-8086 não tinha geração no
       // servidor; o basic-m6502 tinha e ganhou o endpoint equivalente,
       // POST /session). A sessão nasce no primeiro uso (ws/input/reset/
       // status); aqui só se gera o id, único e imprevisível, para o
       // terminal no uniterm ter certeza de que a sessão é do usuário.
-      return jsonResponse({ ok: true, sessionId: generateSessionId() }, 201);
+      // CORS aberto: quem chama é a página do uniterm, de outra origem.
+      const res = jsonResponse({ ok: true, sessionId: generateSessionId() }, 201);
+      res.headers.set("access-control-allow-origin", "*");
+      return res;
     }
 
     const match = url.pathname.match(
