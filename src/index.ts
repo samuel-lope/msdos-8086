@@ -12,7 +12,12 @@ function jsonResponse(data: unknown, status = 200): Response {
 export default {
   async fetch(request: Request, env: Env): Promise<Response> {
     const url = new URL(request.url);
-    if (url.pathname === "/swagger" || url.pathname === "/api/docs") {
+    if (
+      url.pathname === "/" ||
+      url.pathname === "/index.html" ||
+      url.pathname === "/swagger" ||
+      url.pathname === "/api/docs"
+    ) {
       return Response.redirect(new URL("/docs/", url.origin).toString(), 302);
     }
 
