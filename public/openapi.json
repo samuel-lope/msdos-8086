@@ -2,7 +2,7 @@
   "openapi": "3.0.3",
   "info": {
     "title": "MS-DOS 8086 on Cloudflare Workers API",
-    "version": "2.0.0",
+    "version": "2.0.1",
     "description": "API de controle, terminal WebSocket/HTTP e gerenciamento de disco do emulador Intel 8086 + MS-DOS executando em Cloudflare Durable Objects com armazenamento híbrido DO SQLite + R2 (Drive C:)."
   },
   "servers": [
@@ -38,7 +38,7 @@
       "get": {
         "tags": ["Terminal"],
         "summary": "Conectar ao terminal via WebSocket bidirecional",
-        "description": "Atualiza a conexão HTTP para WebSocket (Hibernation API no `DosTerminalDO`).\n\n**Mensagens enviadas pelo servidor:** `init`, `output`, `reset`, `status`, `pong` (`WsServerMessage`).\n\n**Mensagens aceitas pelo cliente:** JSON `WsClientMessage` (`input`, `key`, `flush`, `reset`, `reset-drive`, `ping`) ou texto puro (tratado como `input`).",
+        "description": "Atualiza a conexão HTTP para WebSocket (Hibernation API no `DosTerminalDO`).\n\n**Mensagens enviadas pelo servidor:** `init`, `output`, `reset`, `status`, `pong` (`WsServerMessage`).\n\n**Mensagens aceitas pelo cliente:** JSON `WsClientMessage`. Ações de máquina usam a forma atual `{type:\"control\", name:\"reset\"|\"flush\"|\"reset-drive\"}` (protocolo uniterm); os tipos legados `reset`, `flush` e `reset-drive` continuam aceitos. Também aceita `input`, `key`, `ping` e texto puro (tratado como `input`).",
         "parameters": [
           { "$ref": "#/components/parameters/SessionIdParam" }
         ],
@@ -56,7 +56,7 @@
       "post": {
         "tags": ["Terminal"],
         "summary": "Enviar entrada de teclado/ASCII para a sessão (fallback HTTP)",
-        "description": "Enfileira texto ASCII (`data`) ou uma tecla específica (`ascii` + `scancode` opcional) na fila `INT 16h` da BIOS HLE, executa até `MAX_STEPS_PER_SLICE` (50.000) ciclos da CPU 8086, faz flush atômico de blocos sujos no SQLite e retorna a saída drenada.",
+        "description": "Enfileira texto ASCII (`data`) ou uma tecla específica (`ascii` + `scancode` opcional) na fila `INT 16h` da BIOS HLE, executa a CPU 8086 em fatias com orçamento de tempo de 8 ms por fatia (`SLICE_BUDGET_MS`; teto de 2.000.000 de passos, `MAX_STEPS_PER_SLICE`), persiste as páginas sujas no SQLite e retorna a saída drenada.",
         "parameters": [
           { "$ref": "#/components/parameters/SessionIdParam" }
         ],
@@ -370,7 +370,12 @@
         "properties": {
           "type": {
             "type": "string",
-            "enum": ["input", "key", "flush", "reset", "reset-drive", "ping"]
+            "enum": ["input", "key", "control", "flush", "reset", "reset-drive", "ping"]
+          },
+          "name": {
+            "type": "string",
+            "enum": ["reset", "flush", "reset-drive"],
+            "description": "Ação de máquina quando `type` é `control` (forma atual do protocolo)."
           },
           "data": { "type": "string" },
           "ascii": { "type": "integer" },
