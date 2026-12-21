@@ -7,8 +7,12 @@
   },
   "servers": [
     {
+      "url": "https://msdos.samuellopes.com.br",
+      "description": "Production (domínio próprio)"
+    },
+    {
       "url": "https://msdos-8086.slope.workers.dev",
-      "description": "Production (Cloudflare Workers)"
+      "description": "Production (workers.dev)"
     },
     {
       "url": "http://localhost:8787",
